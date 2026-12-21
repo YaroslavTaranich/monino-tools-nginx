@@ -1,5 +1,7 @@
 # Releases
 
+For the pending User release, see [I8.2.1](docs/i8-release-sync.md).
+
 The overall repository and pipeline architecture is documented in
 `ARCHITECTURE.md`.
 
@@ -14,11 +16,8 @@ production in `release.env` and gives that combination a CalVer deployment ID.
 - Increment `PATCH` for backward-compatible fixes.
 - Change only the services included in a release. A customer-application-only
   release leaves the API and admin versions and commits unchanged.
-- Every component version is immutable. A Docker tag such as
-  `monino-tools-user:1.2.0` must always refer to the commit recorded in its OCI
-  image label.
-- A successful production build also creates a full-SHA alias such as
-  `monino-tools-user:<40-character-commit>` for exact image identification.
+- Component tags are immutable. GHCR uses a build key covering revision, version,
+  frontend build URL and platform. The bundle records the resolved digest.
 - Use Conventional Commit prefixes (`feat:`, `fix:`, `refactor:`, `docs:`,
   `chore:`, `ci:`, `ops:`) so Release Please can calculate and document the next
   version.
@@ -51,36 +50,27 @@ Update `release.env` with:
 - the SemVer and full commit SHA for each component;
 - the root `INFRA_VERSION` from `VERSION`.
 
-Run:
+Stage the three gitlinks before running `./validate-release.sh`. A candidate
+may contain unreleased commits on a development branch. A root release tag
+requires each gitlink to be the corresponding component release tag. Never
+retarget an existing tag. The current user changes need a Release Please
+release before packaging for production.
+
+For local source builds use only a fresh test project and local API URLs.
 
 ```sh
-./validate-release.sh
-docker compose --env-file release.env config --quiet
+docker compose --env-file tests/local.env --env-file release.env -p "monino-dev-$$" \
+  -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.verify.yml build api admin user
 ```
 
-Commit the root repository after all component commits are available remotely,
-then tag the root commit as `v<INFRA_VERSION>`. Bump `INFRA_VERSION` whenever a
-new immutable root release tag is needed, including a deployment-manifest-only
-change.
+For a trusted release, validate and merge the exact combination on main,
+then protect and tag the root as `v<INFRA_VERSION>`. The root CI validates
+without publishing by default. Publication requires a manual run on a
+protected version tag, the publish checkbox, repository variable
+`MONINO_PUBLISH=true`, and the ghcr-release environment. Configure mandatory
+reviewers there. No installation or VPS credentials belong to that workflow.
 
-## Deploying
-
-Run the `Production operations` workflow in the customer application repository
-with operation `verify` and the exact root tag in `release_ref`. After isolated
-verification succeeds, run it again with operation `deploy` and the same tag.
-
-`deploy.sh` compares the currently running image tag with `release.env`. It
-builds and recreates only changed services. It runs database migrations and the
-image cleanup task only when the API changes. Every deployment creates a backup
-that includes its release manifest.
-
-For example, a customer-application-only release changes `USER_VERSION` and
-`USER_COMMIT`; the deployed API and admin containers remain running.
-
-## Rolling back
-
-The deploy script stores the previously running image tags in
-`.previous-release.env`. Run the production workflow with operation `rollback`
-to restore those images and run the smoke test. Rollback intentionally leaves
-database migrations in place, so API migrations must remain compatible with the
-previous application version.
+Record the archive and manifest checksums from the trusted job independently.
+Use the same manifest SHA-256 for verify and deploy. Keep current and previous
+artifacts and their images. See [operations](DEPLOYMENT.md) and
+[local acceptance](docs/i2-release.md).

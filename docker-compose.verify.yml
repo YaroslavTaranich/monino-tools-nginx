@@ -1,18 +1,42 @@
 services:
+  reverse-proxy: !reset null
+  letsencrypt: !reset null
+  pgadmin: !reset null
   postgres:
     container_name: !reset null
-
+    healthcheck:
+      interval: 1s
   api:
+    healthcheck:
+      interval: 1s
     environment:
       VIRTUAL_HOST: ""
       LETSENCRYPT_HOST: ""
-
+      CORS_ORIGINS: http://admin,http://user:3000
   admin:
+    depends_on: !override
+      api:
+        condition: service_healthy
+    healthcheck:
+      interval: 1s
     environment:
       VIRTUAL_HOST: ""
       LETSENCRYPT_HOST: ""
-
+      REACT_APP_API_URL: http://api:3000
   user:
+    depends_on: !override
+      api:
+        condition: service_healthy
+    healthcheck:
+      interval: 1s
     environment:
       VIRTUAL_HOST: ""
       LETSENCRYPT_HOST: ""
+      NEXT_PUBLIC_API_URL: http://api:3000/
+      INTERNAL_API_URL: http://api:3000/
+      HOST: http://user:3000/
+      TELEGRAM_BOT: ""
+      TELEGRAM_CHAT_ID: ""
+networks:
+  app-network:
+    internal: true

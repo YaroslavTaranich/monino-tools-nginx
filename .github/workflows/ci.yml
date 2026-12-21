@@ -1,15 +1,21 @@
 name: CI
-
 on:
   push:
     branches: [main]
     tags: ['v*']
   pull_request:
     branches: [main]
-
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the protected root release tag
+        type: boolean
+        default: false
 permissions:
   contents: read
-
+concurrency:
+  group: monino-build-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   validate:
     runs-on: ubuntu-latest
@@ -17,57 +23,45 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
-      - name: Validate shell scripts
-        run: bash -n create-backup.sh verify-backup.sh restore-backup.sh remote-backup-lib.sh upload-remote-backup.sh download-remote-backup.sh rotate-remote-backups.sh test-remote-backup-retention.sh test-remote-backup-webdav.sh test-remote-backup-restore.sh test-backup-restore.sh test-image-cleanup.sh smoke-test.sh deploy.sh rollback.sh release-lib.sh validate-release.sh
-      - name: Test remote backup retention
-        run: ./test-remote-backup-retention.sh && ./test-remote-backup-webdav.sh
-      - name: Validate release manifest
-        run: ./validate-release.sh
-      - name: Validate Compose configuration
+          fetch-depth: 0
+      - run: |
+          for file in *.sh tests/*.sh; do bash -n "$file"; done
+          ./validate-release.sh
+          ./test-remote-backup-retention.sh
+          ./test-remote-backup-webdav.sh
+          python3 -B -m unittest discover -s tests
+          docker compose --env-file tests/local.env config -q
+          docker pull postgres:15
+          bash ci-images.sh
+          export API_IMAGE=monino-ci-api:test ADMIN_IMAGE=monino-ci-admin:test USER_IMAGE=monino-ci-user:test
+          ./test-backup-restore.sh
+          ./test-image-cleanup.sh
+  publish:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'tag' && github.ref_protected && vars.MONINO_PUBLISH == 'true'
+    environment: ghcr-release
+    runs-on: ubuntu-latest
+    concurrency: monino-ghcr
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - run: |
+          git merge-base --is-ancestor HEAD origin/main
+          ./validate-release.sh
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: bash ci-images.sh publish
         env:
-          ADMIN_EMAIL: ci@example.com
-          POSTGRES_USER: ci
-          POSTGRES_PASSWORD: ci
-          POSTGRES_DB: ci
-          PGADMIN_EMAIL: ci@example.com
-          PGADMIN_PASSWORD: ci
-          JWT_SECRET: ci
-          TELEGRAM_BOT: ci
-          TELEGRAM_CHAT_ID: ci
-        run: docker compose --env-file release.env config --quiet
-      - name: Build production images
-        env:
-          ADMIN_EMAIL: ci@example.com
-          POSTGRES_USER: ci
-          POSTGRES_PASSWORD: ci
-          POSTGRES_DB: ci
-          PGADMIN_EMAIL: ci@example.com
-          PGADMIN_PASSWORD: ci
-          JWT_SECRET: ci
-          TELEGRAM_BOT: ci
-          TELEGRAM_CHAT_ID: ci
-        run: docker compose --env-file release.env build api admin user
-      - name: Test backup and restore
-        env:
-          ADMIN_EMAIL: ci@example.com
-          POSTGRES_USER: ci
-          POSTGRES_PASSWORD: ci
-          POSTGRES_DB: ci
-          PGADMIN_EMAIL: ci@example.com
-          PGADMIN_PASSWORD: ci
-          JWT_SECRET: ci
-          TELEGRAM_BOT: ci
-          TELEGRAM_CHAT_ID: ci
-        run: ./test-backup-restore.sh
-      - name: Test image cleanup
-        env:
-          ADMIN_EMAIL: ci@example.com
-          POSTGRES_USER: ci
-          POSTGRES_PASSWORD: ci
-          POSTGRES_DB: ci
-          PGADMIN_EMAIL: ci@example.com
-          PGADMIN_PASSWORD: ci
-          JWT_SECRET: ci
-          TELEGRAM_BOT: ci
-          TELEGRAM_CHAT_ID: ci
-        run: ./test-image-cleanup.sh
+          MONINO_PUBLISH: ${{ vars.MONINO_PUBLISH }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: monino-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: monino.tar.gz

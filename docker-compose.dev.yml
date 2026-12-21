@@ -1,0 +1,24 @@
+services:
+  api:
+    image: ${COMPOSE_PROJECT_NAME:?}-api:dev
+    build:
+      context: ./api
+      args:
+        APP_VERSION: ${API_VERSION:-development}
+        VCS_REF: ${API_COMMIT:-unknown}
+  admin:
+    image: ${COMPOSE_PROJECT_NAME:?}-admin:dev
+    build:
+      context: ./admin
+      args:
+        REACT_APP_API_URL: http://api:3000
+        APP_VERSION: ${ADMIN_VERSION:-development}
+        VCS_REF: ${ADMIN_COMMIT:-unknown}
+  user:
+    image: ${COMPOSE_PROJECT_NAME:?}-user:dev
+    build:
+      context: ./user
+      args:
+        NEXT_PUBLIC_API_URL: http://api:3000/
+        APP_VERSION: ${USER_VERSION:-development}
+        VCS_REF: ${USER_COMMIT:-unknown}

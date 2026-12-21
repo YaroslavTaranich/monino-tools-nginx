@@ -3,16 +3,24 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 TEST_ROOT=$(mktemp -d)
-export COMPOSE_PROJECT_NAME="monino-remote-restore-test-$$"
-export COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml:$SCRIPT_DIR/docker-compose.verify.yml"
-
+export COMPOSE_PROJECT_NAME="monino-test-$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
+export COMPOSE_FILE="$PWD/docker-compose.yml:$PWD/docker-compose.verify.yml"
+if [[ ! -f release.json ]]; then
+  export COMPOSE_ENV_FILES="$PWD/tests/local.env"
+  export POSTGRES_USER=i2 POSTGRES_PASSWORD=local-test POSTGRES_DB=i2
+fi
+docker compose config -q
+for resource in volume network; do
+  existing=$(docker "$resource" ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")
+  [[ -z "$existing" ]] || exit 1
+done
 cleanup() {
-  docker compose down -v --remove-orphans > /dev/null 2>&1 || true
+  docker compose down -v > /dev/null 2>&1 || true
   rm -rf "$TEST_ROOT"
 }
 trap cleanup EXIT
 
-docker compose up -d postgres
+docker compose up --no-build --pull never -d postgres
 for _ in $(seq 1 30); do
   if docker compose exec -T postgres pg_isready \
     --username="$POSTGRES_USER" --dbname="$POSTGRES_DB" > /dev/null; then
@@ -37,6 +45,6 @@ TABLE_COUNT=$(docker compose exec -T postgres psql \
   --tuples-only --no-align \
   --command="SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public';")
 (( TABLE_COUNT > 0 ))
-docker compose run --rm --no-deps -T api tar -C /app/static -czf - . > /dev/null
+docker compose run --pull never --rm --no-deps -T api tar -C /app/static -czf - . > /dev/null
 
 echo "Remote backup restored successfully in isolated Docker volumes."
