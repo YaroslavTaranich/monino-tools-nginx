@@ -20,7 +20,7 @@ docker compose exec -T postgres sh -c \
   'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore --clean --if-exists --create --username="$POSTGRES_USER" --dbname=postgres' \
   < "$BACKUP_DIR/postgres.dump"
 
-docker compose run --rm --no-deps -T api sh -c \
+docker compose run --pull never --rm --no-deps -T api sh -c \
   'set -eu
   staging=/app/static/.restore-staging
   rm -rf "$staging"
@@ -40,6 +40,6 @@ docker compose run --rm --no-deps -T api sh -c \
   < "$BACKUP_DIR/static-data.tar.gz"
 
 if [[ ${RESTORE_START_SERVICES:-yes} == yes ]]; then
-  docker compose up -d api admin user
+  docker compose up --no-build --pull never -d --no-deps api admin user
 fi
 echo "Restore complete: ${BACKUP_DIR}"

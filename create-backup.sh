@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+umask 077
 
 BACKUP_ROOT=${BACKUP_ROOT:-./backups}
 TIMESTAMP=$(date -u +%Y%m%dT%H%M%SZ)
@@ -19,18 +20,25 @@ docker compose exec -T postgres sh -c \
   'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump --format=custom --create --username="$POSTGRES_USER" --dbname="$POSTGRES_DB"' \
   > "${BACKUP_DIR}/postgres.dump"
 
-docker compose run --rm --no-deps -T api tar -C /app/static -czf - . \
+docker compose run --pull never --rm --no-deps -T api tar -C /app/static -czf - . \
   > "${BACKUP_DIR}/static-data.tar.gz"
 
-docker compose config --no-interpolate > "${BACKUP_DIR}/compose.yml"
-git -c safe.directory="$PWD" rev-parse HEAD > "${BACKUP_DIR}/git-revision.txt"
+cp docker-compose.yml "$BACKUP_DIR/compose.yml"
+if [[ -f release.json ]]; then
+  cp release.json "$BACKUP_DIR/"
+  python3 -c 'import json; print(json.load(open("release.json"))["root"])' > "$BACKUP_DIR/git-revision.txt"
+else
+  git rev-parse HEAD > "$BACKUP_DIR/git-revision.txt"
+fi
 cp "$RELEASE_MANIFEST" "${BACKUP_DIR}/release.env"
 (
   cd "$BACKUP_DIR"
+  extra=()
+  if [[ -f release.json ]]; then extra+=(release.json); fi
   if command -v sha256sum > /dev/null 2>&1; then
-    sha256sum postgres.dump static-data.tar.gz release.env > SHA256SUMS
+    sha256sum postgres.dump static-data.tar.gz release.env compose.yml git-revision.txt ${extra[@]+"${extra[@]}"} > SHA256SUMS
   else
-    shasum -a 256 postgres.dump static-data.tar.gz release.env > SHA256SUMS
+    shasum -a 256 postgres.dump static-data.tar.gz release.env compose.yml git-revision.txt ${extra[@]+"${extra[@]}"} > SHA256SUMS
   fi
 )
 

@@ -25,6 +25,7 @@ fi
 docker compose exec -T postgres pg_restore --list \
   < "$BACKUP_DIR/postgres.dump" > /dev/null
 
+tar -tzf "$BACKUP_DIR/static-data.tar.gz" > /dev/null
 while IFS= read -r entry; do
   if [[ "$entry" == /* || "$entry" == .. || "$entry" == ../* || "$entry" == */.. || "$entry" == */../* ]]; then
     echo "Unsafe path in static-data archive: $entry" >&2
