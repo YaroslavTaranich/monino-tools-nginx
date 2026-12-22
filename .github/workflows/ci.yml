@@ -60,6 +60,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - run: bash ci-images.sh publish
         env:
+          PUBLISH_REQUESTED: ${{ inputs.publish }}
           MONINO_PUBLISH: ${{ vars.MONINO_PUBLISH }}
       - uses: actions/upload-artifact@v4
         with:

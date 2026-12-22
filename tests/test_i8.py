@@ -105,3 +105,24 @@ class Topology(unittest.TestCase):
             entry['archive_sha256'] = '0' * 64
             with self.assertRaises(ValueError):
                 check_bundle(entry, payload.getvalue(), run)
+
+    def test_publish_refused_before_docker(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / 'invoked'
+            stub = Path(tmp) / 'docker'
+            stub.write_text('#!/bin/sh\ntouch "$MARKER"\nexit 1\n')
+            stub.chmod(0o755)
+            env = dict(PATH=tmp + os.pathsep + os.environ['PATH'], MARKER=str(marker),
+                       GITHUB_ACTIONS='true', GITHUB_REF_TYPE='tag',
+                       GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REF_PROTECTED='true',
+                       MONINO_PUBLISH='true', PUBLISH_REQUESTED='true')
+            for key, value in dict(GITHUB_ACTIONS='false', GITHUB_REF_TYPE='branch',
+                                   GITHUB_EVENT_NAME='push', GITHUB_REF_PROTECTED='false',
+                                   MONINO_PUBLISH='false', PUBLISH_REQUESTED='false').items():
+                with self.subTest(key=key):
+                    result = sp.run(['bash', 'ci-images.sh', 'publish'], capture_output=True,
+                                    env={**env, key: value})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b'Publication disabled', result.stderr)
+                    self.assertFalse(marker.exists())
