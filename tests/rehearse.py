@@ -113,13 +113,12 @@ def transition(key):
         (old / f).write_bytes(sp.check_output(['git','show','bade4ca:'+f]))
     shutil.copyfile(host.envfile,old / '.env')
     label = 'a85a415cf7b1ec8b12cfdb633ed335b14b08b6ca'
-    tag = project + '-user:legacy'
-    cid = run('docker','create','--network','none','--pull','never',prefix+'-user:a')
-    try:
-        run('docker','commit','-c','LABEL org.opencontainers.image.revision='+label,cid,tag)
-    finally:
-        run('docker','rm',cid)
-    env = {**first.env,'USER_IMAGE':tag,'USER_COMMIT':label}
+    tag = prefix + '-user:old'
+    labels = image_info(tag)['Config']['Labels']
+    assert labels['org.opencontainers.image.revision'] == label
+    assert labels['org.opencontainers.image.version'] == '2.1.0'
+    env = {**first.env,'USER_IMAGE':tag,'USER_COMMIT':label,'USER_VERSION':'2.1.0',
+           'RELEASE_VERSION':'2026.09.20.1'}
     previous = first.env
     first.env = env
     first.start('user')
@@ -133,6 +132,7 @@ def transition(key):
     ids = legacy.live()
     host.switch('deploy',key)
     assert host.state()['previous'] == saved
+    assert Release(host,key).live()['user'] != ids['user']
     host.switch('rollback')
     assert legacy.live()['postgres'] == ids['postgres']
     assert host.state()['current'] == saved and old.is_dir()
@@ -183,6 +183,26 @@ def test():
         reject(lambda: Host(base,project).lock())
         sql("INSERT INTO categories(name,label,title,description,html_title,html_description) VALUES ('new','new','new','new','new','new')")
         first.compose('exec','-T','api','sh','-c','echo fresh > /app/static/new')
+        if '--persistence' in sys.argv:
+            saved = data()
+            pg = first.inspect('postgres')['postgres']
+            mount, = [m for m in pg['Mounts'] if m['Destination']=='/var/lib/postgresql/data']
+            volume, = json.loads(run('docker','volume','inspect',project+'_pgdata'))
+            assert mount['Type']=='volume' and mount['Name']==volume['Name']
+            assert (volume['Options'] or {}).get('type') != 'tmpfs'
+            first.start('postgres')
+            assert first.inspect('postgres')['postgres']['Id'] != pg['Id']
+            assert data() == saved and first.schema() == host.state()['schema']
+            first.probe()
+            print('PostgreSQL recreated, schema and checksums OK',flush=True)
+            first.backup()
+            backup, = host.backups.iterdir()
+            for name in ['postgres.dump','static-data.tar.gz']:
+                damaged = base / ('bad-' + name)
+                shutil.copytree(backup,damaged)
+                (damaged/name).write_bytes(b'broken')
+                reject(lambda: run('./verify-backup.sh',str(damaged),cwd=first.folder,env=first.env))
+            print('Damaged archives rejected',flush=True)
         for apps in [('user',),('admin',),('api',),APPS]:
             before = first.live()
             key = make(apps)

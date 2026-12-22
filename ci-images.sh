@@ -16,7 +16,8 @@ for app in api admin user; do
   args=(--platform "$platform" --build-arg APP_VERSION="$version" --build-arg VCS_REF="$revision" --label "com.moninotools.inputs=$key")
   if [[ -n $url ]]; then args+=(--build-arg "$url"); fi
   if [[ ${1:-} == publish ]]; then
-    [[ $GITHUB_REF_TYPE == tag && $GITHUB_EVENT_NAME == workflow_dispatch && $MONINO_PUBLISH == true ]]
+    [[ ${GITHUB_REF_TYPE:-} == tag && ${GITHUB_EVENT_NAME:-} == workflow_dispatch &&
+       ${GITHUB_REF_PROTECTED:-} == true && ${MONINO_PUBLISH:-} == true ]]
     ref="$repo:inputs-$key"
     if docker buildx imagetools inspect "$ref" >inspect.txt 2>inspect.err; then
       digest=$(awk '/^Digest:/ {print $2; exit}' inspect.txt)

@@ -66,7 +66,7 @@ class Topology(unittest.TestCase):
         sys.path.insert(0, str(INFRA / 'scripts'))
         try:
             from release_manifest import describe, MONINO
-            from select_release import check_bundle
+            from select_release import check_bundle, validate_source
         finally:
             sys.path.pop(0)
         with tempfile.TemporaryDirectory() as tmp:
@@ -88,6 +88,20 @@ class Topology(unittest.TestCase):
             entry = dict(manifest=describe(MONINO, folder), archive_sha256=sha(archive.getvalue()))
             run = dict(head_branch='v' + (folder / 'VERSION').read_text().strip())
             check_bundle(entry, payload.getvalue(), run)
+            with self.assertRaises(ValueError):
+                check_bundle(entry, payload.getvalue(), dict(head_branch='v0.0.0'))
+            entry.update(run_id=42, attempt=2, artifact_id=123)
+            repo = dict(full_name='YaroslavTaranich/monino-tools-nginx')
+            run.update(id=42, run_attempt=2, path='.github/workflows/ci.yml',
+                       repository=repo, head_repository=repo, head_sha=commit,
+                       status='completed', conclusion='success', event='workflow_dispatch')
+            artifact = dict(id=123, expired=False, name=f'monino-{commit}-42-2',
+                            workflow_run=dict(id=42, head_sha=commit), size_in_bytes=payload.tell())
+            validate_source(entry, run, artifact)
+            with self.assertRaises(ValueError):
+                validate_source(entry, dict(run, event='push'), artifact)
+            with self.assertRaises(ValueError):
+                validate_source(entry, run, dict(artifact, expired=True))
             entry['archive_sha256'] = '0' * 64
             with self.assertRaises(ValueError):
                 check_bundle(entry, payload.getvalue(), run)

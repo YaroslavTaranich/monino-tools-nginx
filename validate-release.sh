@@ -30,7 +30,7 @@ if not version == lock["version"] == lock["packages"][""]["version"] == json.loa
         (app / ".release-please-manifest.json").read_text())["."]:
     sys.exit("Release Please version mismatch")
 PY
-  if [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
+  if [[ ${GITHUB_REF_TYPE:-} == tag || ${CHECK_COMPONENT_TAGS:-} == true ]]; then
     [[ $(git -C "$app" rev-parse "v$(package_version "$app")^{commit}") == "$(git -C "$app" rev-parse HEAD)" ]] ||
       release_error "$app must point to a released version"
   fi

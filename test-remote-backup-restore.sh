@@ -22,13 +22,13 @@ trap cleanup EXIT
 
 docker compose up --no-build --pull never -d postgres
 for _ in $(seq 1 30); do
-  if docker compose exec -T postgres pg_isready \
+  if docker compose exec -T postgres pg_isready -h 127.0.0.1 \
     --username="$POSTGRES_USER" --dbname="$POSTGRES_DB" > /dev/null; then
     break
   fi
   sleep 1
 done
-docker compose exec -T postgres pg_isready \
+docker compose exec -T postgres pg_isready -h 127.0.0.1 \
   --username="$POSTGRES_USER" --dbname="$POSTGRES_DB" > /dev/null
 
 "$SCRIPT_DIR/download-remote-backup.sh" latest "$TEST_ROOT/backups"

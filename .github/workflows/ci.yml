@@ -26,7 +26,7 @@ jobs:
           fetch-depth: 0
       - run: |
           for file in *.sh tests/*.sh; do bash -n "$file"; done
-          ./validate-release.sh
+          CHECK_COMPONENT_TAGS=true ./validate-release.sh
           ./test-remote-backup-retention.sh
           ./test-remote-backup-webdav.sh
           python3 -B -m unittest discover -s tests
@@ -52,7 +52,7 @@ jobs:
           fetch-depth: 0
       - run: |
           git merge-base --is-ancestor HEAD origin/main
-          ./validate-release.sh
+          CHECK_COMPONENT_TAGS=true ./validate-release.sh
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io

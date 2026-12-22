@@ -151,8 +151,8 @@ python3 -B -m unittest discover -s tests
 (cd api && npm test -- --runInBand)
 prefix=monino-i2-$(python3 -c 'import secrets;print(secrets.token_hex(6))')
 out=$(mktemp -d)/build
-bash tests/offline-build.sh "$out"
-bash tests/offline-images.sh "$out" "$prefix"
+bash tests/offline-build.sh "$out" --legacy
+bash tests/offline-images.sh "$out" "$prefix" --legacy
 export API_IMAGE="$prefix-api:a" ADMIN_IMAGE="$prefix-admin:a" USER_IMAGE="$prefix-user:a"
 docker compose --env-file tests/local.env -p "$prefix" -f docker-compose.yml -f docker-compose.verify.yml config -q
 docker compose --env-file tests/local.env -p "$prefix" -f docker-compose.yml -f docker-compose.verify.yml up --no-build --pull never -d --wait postgres
@@ -162,7 +162,7 @@ docker compose --env-file tests/local.env -p "$prefix" -f docker-compose.yml -f 
 ./test-image-cleanup.sh
 ./test-remote-backup-retention.sh
 ./test-remote-backup-webdav.sh
-for mode in --verify --negative --legacy '--schedule --measure'; do
+for mode in --verify --negative --legacy --persistence '--schedule --measure'; do
   python3 -Bu tests/rehearse.py "$prefix" $mode
 done
 git diff --check

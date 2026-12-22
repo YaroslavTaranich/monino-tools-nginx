@@ -1,6 +1,6 @@
 # Releases
 
-For the pending User release, see [I8.2.1](docs/i8-release-sync.md).
+For the local release candidate, see [I8.2.1](docs/i8-release-sync.md).
 
 The overall repository and pipeline architecture is documented in
 `ARCHITECTURE.md`.
@@ -50,11 +50,10 @@ Update `release.env` with:
 - the SemVer and full commit SHA for each component;
 - the root `INFRA_VERSION` from `VERSION`.
 
-Stage the three gitlinks before running `./validate-release.sh`. A candidate
-may contain unreleased commits on a development branch. A root release tag
-requires each gitlink to be the corresponding component release tag. Never
-retarget an existing tag. The current user changes need a Release Please
-release before packaging for production.
+Stage the three gitlinks before running `./validate-release.sh`. For a PR, run
+`CHECK_COMPONENT_TAGS=true ./validate-release.sh` with the published component
+tags available in each submodule. CI checks each gitlink against its tag.
+Tag builds also check the root tag against HEAD. Never retarget a tag.
 
 For local source builds use only a fresh test project and local API URLs.
 
