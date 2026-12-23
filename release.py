@@ -46,8 +46,75 @@ def compatible(old, new):
             check(old.data['files'][name] == new.data['files'][name], 'Separate proxy maintenance required')
 
 
+def fingerprint(mapping):
+    return sha(json.dumps(mapping, sort_keys=True, separators=(',', ':')).encode())
+
+
+def infra_ref(data, key, overlay):
+    """Canonical fingerprint of the selected infra/v1 manifest."""
+    check(not data['legacy'], 'Legacy imports require nginx')
+    return fingerprint(dict(format='infra/v1', project=PROJECT, build_domain=None,
+                            version=data['versions']['RELEASE_VERSION'], commit=data['root'],
+                            config_sha256=fingerprint({**data['files'], 'release.json': key}),
+                            schema_sha256=fingerprint(data['migrations']), override_sha256=digest(overlay),
+                            images=data['images'], api=data['api_contract'], platform=data['platform']))
+
+
+def private_config(env, labels):
+    check(not any(k.startswith(('VIRTUAL_', 'LETSENCRYPT_', 'NGINX_PROXY_')) for k in env)
+          and not any('nginx_proxy' in k or 'nginx-proxy' in k for k in labels), 'Proxy discovery')
+
+
+MOUNTS = {'postgres': ('pgdata', '/var/lib/postgresql/data'), 'api': ('static-data', '/app/static')}
+
+
+def validate_model(host, model):
+    project = host.project
+    services = model['services']
+    check(model['name'] == project, 'Wrong project')
+    nets = model['networks']
+    private = nets['app-network']
+    check(private['name'] == project + '_app-network' and not private.get('external')
+          and private['driver'] == 'bridge', 'Private network drift')
+    if host.test:
+        check(private.get('internal'), 'Unsafe test network')
+    if host.edge or host.test:
+        check(set(services) == {*APPS, 'postgres'}, 'Unexpected services')
+    if host.edge:
+        check(set(nets) == {'edge', 'app-network'} and nets['edge']['external']
+              and nets['edge']['name'] == host.edge, 'Wrong edge network')
+        check(set(model['volumes']) == {'pgdata', 'static-data'}, 'Volume drift')
+        for name, spec in model['volumes'].items():
+            check(spec['name'] == project + '_' + name and not spec.get('external')
+                  and not spec.get('driver_opts') and spec.get('driver','local') == 'local', 'Volume drift')
+    for app in (*APPS, 'postgres'):
+        spec = services[app]
+        expected = {'app-network'}
+        if host.edge and app != 'postgres':
+            expected = {'edge', 'app-network'} if app == 'api' else {'edge'}
+        check(set(spec['networks']) == expected and not spec.get('network_mode'), 'Network drift')
+        check(not spec.get('ports') and not spec.get('build'), 'Unexpected ports or build')
+        if host.test or host.edge:
+            check(not spec.get('container_name'), 'Fixed container name')
+        if host.edge:
+            private_config(spec['environment'], spec.get('labels', {}))
+            check(int(spec.get('mem_limit', 0)) > 0 and spec.get('cpus', 0) > 0
+                  and spec.get('logging', {}).get('driver') == 'local'
+                  and set(spec['logging'].get('options', {})) == {'max-size', 'max-file'},
+                  'Missing resource limits')
+            if app != 'postgres':
+                check(spec['networks']['edge'].get('aliases') == ['monino-' + app], 'Alias drift')
+            mounts = [(m['source'], m['target']) for m in spec.get('volumes', [])
+                      if m['type'] == 'volume' and not m.get('read_only')]
+            check(len(mounts) == len(spec.get('volumes', []))
+                  and mounts == ([MOUNTS[app]] if app in MOUNTS else []), 'Volume drift')
+        elif host.test:
+            check(not spec['environment'].get('VIRTUAL_HOST')
+                  and not spec['environment'].get('LETSENCRYPT_HOST'), 'Public test service')
+
+
 class Release:
-    def __init__(self, host, key, legacy=False):
+    def __init__(self, host, key, legacy=False, infra=None):
         check(re.fullmatch(HEX, key), 'Expected trusted release.json SHA-256')
         self.host, self.key = host, key
         self.folder = host.base / 'releases' / key
@@ -56,8 +123,26 @@ class Release:
         self.env = dict(PATH=os.environ['PATH'], HOME=os.environ['HOME'],
                         COMPOSE_PROJECT_NAME=host.project, COMPOSE_ENV_FILES=str(host.envfile),
                         COMPOSE_FILE=str(self.folder / 'docker-compose.yml'), **self.data['versions'])
-        if host.test:
+        if host.test and not host.edge:
             self.env['COMPOSE_FILE'] += ':' + str(self.folder / 'docker-compose.verify.yml')
+        self.infra = infra
+        if host.edge:
+            check(isinstance(infra, str) and re.fullmatch(HEX, infra), 'Expected infra/v1 fingerprint')
+            self.overlay = host.base / 'infra' / infra / 'compose.infra.yaml'
+            self.env['EDGE_NETWORK'] = host.edge
+            self.env['COMPOSE_FILE'] += ':' + str(self.overlay)
+            if host.test:
+                # Apply isolation last. Empty discovery variables would undo !reset.
+                self.isolation = host.base / ('verify-' + key + '.yml')
+                self.isolation_bytes = b''.join(line for line in
+                    (self.folder / 'docker-compose.verify.yml').read_bytes().splitlines(True)
+                    if not line.strip().startswith((b'VIRTUAL_HOST:', b'LETSENCRYPT_HOST:')))
+                if not self.isolation.exists():
+                    with self.isolation.open('xb') as stream:
+                        stream.write(self.isolation_bytes)
+                self.env['COMPOSE_FILE'] += ':' + str(self.isolation)
+        else:
+            check(infra is None, 'Unexpected Infra configuration')
         self.ids = {}
         for app in APPS:
             ref = self.data['images'][app]
@@ -82,40 +167,118 @@ class Release:
             self.env[app.upper() + '_IMAGE'] = image
         model = json.loads(self.compose('config', '--format', 'json'))
         self.services = model['services']
-        check(model['name'] == host.project, 'Wrong project')
+        validate_model(host, model)
         for app in APPS:
             spec = self.services[app]
             check('build' not in spec and spec['image'] == self.env[app.upper() + '_IMAGE'], 'Image override')
-        if host.test:
-            check(set(self.services) == set(APPS) | {'postgres'} and model['networks']['app-network']['internal'],
-                  'Unsafe test network')
-            for spec in self.services.values():
-                check(not spec.get('container_name') and not spec.get('ports')
-                      and not spec['environment'].get('VIRTUAL_HOST')
-                      and not spec['environment'].get('LETSENCRYPT_HOST'), 'Public test service')
+        if host.edge:
+            check(self.services['postgres']['image'] == 'postgres:15', 'Unexpected database')
+            self.ids['postgres'] = image_info('postgres:15')['Id']
+
+    def validate_files(self):
+        if self.infra:
+            if self.host.test:
+                check(not self.isolation.is_symlink() and self.isolation.read_bytes() == self.isolation_bytes,
+                      'Isolation checksum')
+            check(not any(p.is_symlink() for p in (self.overlay, self.overlay.parent, self.overlay.parent.parent))
+                  and self.overlay.is_file() and infra_ref(self.data, self.key, self.overlay) == self.infra,
+                  'Infra checksum')
+            for name in ('docker-compose.yml', 'docker-compose.verify.yml'):
+                path = self.folder / name
+                check(not path.is_symlink() and digest(path) == self.data['files'][name], 'Compose checksum')
 
     def compose(self, *args, **kwargs):
+        self.validate_files()
         return run('docker', 'compose', *args, cwd=self.folder, env=self.env, **kwargs)
 
     def script(self, name, **extra):
+        self.validate_files()
         return run('./' + name + '.sh', cwd=self.folder, env={**self.env, **extra})
+
+    def resources(self):
+        project = self.host.project
+        private = project + '_app-network'
+        networks = json.loads(run('docker', 'network', 'inspect', private, self.host.edge))
+        volumes = json.loads(run('docker', 'volume', 'inspect', project+'_pgdata', project+'_static-data'))
+        result = {}
+        for net in networks:
+            check(net['Driver'] == 'bridge' and (not self.host.test or net['Internal']), 'Network drift')
+            if net['Name'] == private:
+                labels = net['Labels']
+                check(labels['com.docker.compose.project'] == project
+                      and labels['com.docker.compose.network'] == 'app-network', 'Foreign network')
+            result[net['Name']] = net['Id']
+        for vol in volumes:
+            labels = vol['Labels']
+            check(vol['Driver'] == 'local' and not vol['Options']
+                  and labels['com.docker.compose.project'] == project
+                  and project + '_' + labels['com.docker.compose.volume'] == vol['Name'], 'Foreign volume')
+            result[vol['Name']] = vol['CreatedAt']
+        return result
 
     def inspect(self, *services):
         ids = self.compose('ps','-aq',*services).split()
         check(len(ids) == len(services), 'Missing or duplicate containers')
         items = json.loads(run('docker','inspect',*ids))
-        return {i['Config']['Labels']['com.docker.compose.service']: i for i in items}
+        result = {i['Config']['Labels']['com.docker.compose.service']: i for i in items}
+        check(set(result) == set(services), 'Unexpected service')
+        return result
+
+    def connections(self, app, item, resources, stopped=False):
+        project = self.host.project
+        edge = self.host.edge
+        labels = item['Config']['Labels']
+        check(labels.get('com.docker.compose.project') == project
+              and labels.get('com.docker.compose.service') == app, 'Foreign container')
+        networks = item['NetworkSettings']['Networks']
+        private = project + '_app-network'
+        expected = {private}
+        if edge and app != 'postgres':
+            expected = {edge, private} if app == 'api' else {edge}
+        check(set(networks) == expected, 'Network drift')
+        check(not item['HostConfig'].get('PortBindings') and not item['HostConfig'].get('PublishAllPorts')
+              and not any((item['NetworkSettings'].get('Ports') or {}).values()), 'Published ports')
+        if edge:
+            for name, net in networks.items():
+                check(net['NetworkID'] == resources[name] or (stopped and not net['NetworkID']), 'Network ID drift')
+            if edge in networks:
+                aliases = set(networks[edge].get('Aliases') or [])
+                check({'monino-' + app, app} <= aliases and aliases <= {
+                    'monino-' + app, app, item['Name'].lstrip('/')}, 'Alias drift')
+            env = dict(pair.split('=',1) for pair in item['Config']['Env'])
+            private_config(env, labels)
+            mounts = [(m['Name'], m['Destination']) for m in item['Mounts']
+                      if m['Type'] == 'volume' and m['RW']]
+            expected_mounts = []
+            if app in MOUNTS:
+                name, dest = MOUNTS[app]
+                expected_mounts.append((project + '_' + name, dest))
+            check(len(mounts) == len(item['Mounts']) and mounts == expected_mounts, 'Volume drift')
 
     def live(self, require_app_health=True):
         items = self.inspect('postgres', *APPS)
+        resources = self.resources() if self.host.edge else {}
+        if self.host.edge:
+            members = run('docker', 'ps', '-aq', '--no-trunc', '--filter',
+                          'label=com.docker.compose.project=' + self.host.project)
+            check(set(members.split()) == {item['Id'] for item in items.values()}, 'Unexpected project container')
+        if self.host.edge and self.host.link.is_symlink():
+            check(resources == self.host.state()['resources'], 'Resource replacement')
         for app, item in items.items():
             if app == 'postgres' or require_app_health:
                 check(item['State']['Health']['Status'] == 'healthy', 'Unhealthy ' + app)
-            check(set(item['NetworkSettings']['Networks']) == {self.host.project + '_app-network'}, 'Network drift')
-            if app != 'postgres':
+            self.connections(app, item, resources)
+            if self.host.edge:
+                spec, actual = self.services[app], item['HostConfig']
+                check(actual['Memory'] == int(spec['mem_limit'])
+                      and actual['NanoCpus'] == round(spec['cpus'] * 1e9)
+                      and actual['LogConfig']['Type'] == spec['logging']['driver']
+                      and actual['LogConfig']['Config'] == spec['logging']['options'],
+                      'Runtime limits or logging drift')
+            if app != 'postgres' or self.host.edge:
                 check(item['Image'] == self.ids[app], 'Live image mismatch ' + app)
                 labels = item['Config']['Labels']
-                for k,v in self.services[app]['labels'].items():
+                for k,v in self.services[app].get('labels', {}).items():
                     if k != 'com.moninotools.release':
                         check(labels.get(k) == v, 'Live label mismatch ' + app)
                 env = dict(pair.split('=',1) for pair in item['Config']['Env'])
@@ -125,6 +288,20 @@ class Release:
             check(any(m.get('Name') == self.host.project + '_' + volume and m['Destination'] == dest
                       for m in items[app]['Mounts']), 'Volume drift')
         return {k:v['Id'] for k,v in items.items()}
+
+    def recovery_check(self, candidate, apps, state):
+        resources = self.resources()
+        check(resources == state['resources'], 'Resource replacement')
+        # Compose may have removed the replaced service before interruption.
+        ids = self.compose('ps', '-aq', 'postgres', *APPS).split()
+        seen = set()
+        for item in json.loads(run('docker', 'inspect', *ids)):
+            app = item['Config']['Labels']['com.docker.compose.service']
+            check(app in self.ids and app not in seen, 'Recovery service drift')
+            seen.add(app)
+            check(item['Image'] in (self.ids[app], candidate.ids[app]), 'Recovery image drift')
+            self.connections(app, item, resources, stopped=app in apps and not item['State']['Running'])
+        check(set(self.ids) - seen <= set(apps), 'Missing unchanged service')
 
     def schema(self):
         def db(cmd):
@@ -165,10 +342,15 @@ def credentials(prefix):
 
 
 class Host:
-    def __init__(self, base=BASE, project=PROJECT):
+    def __init__(self, base=BASE, project=PROJECT, mode='nginx'):
         self.base, self.project = base, project
         self.test = project != PROJECT
         check(not self.test or re.fullmatch(r'monino-i2-[a-f0-9]{20}', project), 'Test project')
+        check(mode in ('nginx','infra'), 'Invalid release mode')
+        self.mode = mode
+        self.edge = None
+        if mode == 'infra':
+            self.edge = (project + '-' if self.test else '') + 'edge-monino'
         self.platform = platform()
         self.envfile = base / 'runtime.env' if self.test else base.parent / PROJECT / '.env'
         self.backups = base / 'backups' if self.test else base.parent / PROJECT / 'backups'
@@ -185,35 +367,58 @@ class Host:
 
     def state(self):
         dest = Path(os.readlink(self.link))
-        check(dest.parent.parent == self.base / 'generations' and dest.name == 'current', 'Foreign current')
+        check(dest.parent.parent == self.base / 'generations' and dest.name == 'current'
+              and not dest.parent.is_symlink() and not (dest.parent / 'state.json').is_symlink(), 'Foreign current')
         state = json.loads((dest.parent / 'state.json').read_text())
+        check(state.get('mode', 'nginx') == self.mode, 'Release mode mismatch')
+        if self.edge:
+            check(dest.parent.name == fingerprint(state), 'Generation checksum')
         check(dest.resolve() == self.base.resolve() / 'releases' / state['current'], 'Pointer drift')
         check(digest(self.envfile) == state['env'], 'Runtime env changed. Review separately.')
         return state
 
     def commit(self, target, previous, schema):
-        folder = self.base / 'generations' / secrets.token_hex(12)
+        state = dict(current=target.key, previous=previous.key if previous else None,
+                     schema=schema, env=digest(self.envfile), mode=self.mode)
+        if self.edge:
+            state.update(current_infra=target.infra, previous_infra=previous.infra if previous else None,
+                         resources=target.resources(), generation=secrets.token_hex(12))
+        folder = self.base / 'generations' / (fingerprint(state) if self.edge else secrets.token_hex(12))
         folder.mkdir(parents=True)
-        state = dict(current=target.key, previous=previous, schema=schema, env=digest(self.envfile))
         (folder / 'state.json').write_text(json.dumps(state))
         (folder / 'current').symlink_to(target.folder)
         temp = self.link.with_name('.next-' + folder.name)
         temp.symlink_to(folder / 'current')
         temp.replace(self.link)
 
-    def switch(self, action, key=None):
+    def switch(self, action, key=None, infra=None):
+        check(action in ('deploy', 'rollback', 'recover'), 'Invalid switch')
+        space(self.base)
         state = self.state()
-        current = Release(self, state['current'], True)
-        previous = Release(self, state['previous'], True) if state['previous'] else None
+        current = Release(self, state['current'], True, state.get('current_infra'))
+        previous = Release(self, state['previous'], True, state.get('previous_infra')) if state['previous'] else None
         if action == 'recover':
             journal = json.loads(self.pending.read_text())
-            check(state['current'] in [journal['from'],journal['to']], 'Journal mismatch')
+            origin = (journal['from'], journal.get('from_infra'))
+            destination = (journal['to'], journal.get('to_infra'))
+            active = (current.key, current.infra)
+            check(active in (origin, destination), 'Journal mismatch')
+            if self.edge:
+                candidate = Release(self, destination[0], infra=destination[1])
+                if active == origin:
+                    compatible(current, candidate)
+                    check(candidate.changed(current) == journal['apps'], 'Journal services')
+                    current.recovery_check(candidate, journal['apps'], state)
+                else:
+                    check(previous and (previous.key, previous.infra) == origin, 'Journal origin')
+                    current.live()
             check(current.schema() == state['schema'], FORWARD)
             check(set(journal['apps']) <= set(APPS), 'Invalid recovery services')
-            if state['current'] == journal['from']:
+            if active == origin:
                 for app in journal['apps']:
                     current.start(app)
             current.probe()
+            check(current.schema() == state['schema'], FORWARD)
             self.pending.unlink()
             return
         check(not self.pending.exists(), 'Interrupted operation. Inspect and run recover.')
@@ -221,18 +426,21 @@ class Host:
             check(previous, 'No previous release')
             target = previous
         else:
-            target = Release(self, key)
+            target = Release(self, key, infra=infra)
         compatible(current, target)
+        if self.edge:
+            check(current.services['postgres'] == target.services['postgres'], 'Database maintenance required')
         current.live(require_app_health=action != 'rollback')
         check(current.schema() == state['schema'], FORWARD)
-        if current.key == target.key:
+        if (current.key, current.infra) == (target.key, target.infra):
             current.probe()
             return
         apps = target.changed(current)
         current.backup()
         space(self.base)
         temp = self.pending.with_suffix('.tmp')
-        temp.write_text(json.dumps({'from':current.key, 'to':target.key, 'apps':apps}))
+        temp.write_text(json.dumps({'from':current.key, 'to':target.key, 'apps':apps,
+                                    'from_infra':current.infra, 'to_infra':target.infra}))
         temp.replace(self.pending)
         try:
             if action == 'deploy' and 'api' in apps:
@@ -242,7 +450,7 @@ class Host:
                 target.start(app)
             target.probe()
             check(target.schema() == state['schema'], FORWARD)
-            self.commit(target, current.key, state['schema'])
+            self.commit(target, current, state['schema'])
         except Exception:
             self.switch('recover')
             raise
@@ -250,7 +458,7 @@ class Host:
 
     def scheduled(self, action):
         state = self.state()
-        current = Release(self, state['current'], True)
+        current = Release(self, state['current'], True, state.get('current_infra'))
         current.live(require_app_health=False)
         extra = credentials('YANDEX_WEBDAV_')
         if action == 'backup':
@@ -294,10 +502,10 @@ def cleanup(host, number):
     check(not folder.is_symlink() and folder.is_dir(), 'Unknown verify ID')
     record = json.loads((folder / 'owner.json').read_text())
     check(record['run'] == number and record['status'] == 'finished', 'Foreign or active verify')
-    test = Host(folder,record['project'])
+    test = Host(folder,record['project'],record.get('mode','nginx'))
     check(test.test, 'Not a test')
     test.resolve = host.resolve
-    target = Release(test,record['key'])
+    target = Release(test,record['key'],infra=record.get('infra'))
     check(not (folder / 'releases').is_symlink(), 'Foreign verify directory')
     for kind, names in [('volume',['pgdata','static-data']),('network',['app-network'])]:
         for name in names:
@@ -312,14 +520,25 @@ def cleanup(host, number):
         check(Path(labels['com.docker.compose.project.working_dir']).resolve() == target.folder.resolve()
               and not any(m['Type'] == 'bind' for m in obj['Mounts']), 'Foreign container')
     target.compose('down','--volumes')
+    if test.edge:
+        check(run('docker','network','inspect','-f','{{.Id}}',test.edge) == record['edge_id'], 'Foreign edge')
+        run('docker','network','rm',record['edge_id'])
     (folder / 'owner.json').rename(folder / 'cleaned.json')
 
 
-def rehearsal(host, key, number):
+def ensure_unused(test):
+    check(test.test, 'Expected disposable project')
+    for cmd in [['ps','-a'], ['volume','ls'], ['network','ls']]:
+        names = run('docker', *cmd, '--format', '{{.Names}}' if cmd[0] == 'ps' else '{{.Name}}')
+        check(test.project not in names and not run('docker', *cmd, '-q', '--filter',
+              'label=com.docker.compose.project=' + test.project), 'Test project collision')
+
+
+def rehearsal(host, key, number, infra=None):
     folder = ticket(host.base,number)
     folder.mkdir(parents=True)
     project = 'monino-i2-' + secrets.token_hex(10)
-    test = Host(folder, project)
+    test = Host(folder, project, host.mode)
     test.resolve = host.resolve
     test.envfile.write_text('POSTGRES_USER=i2\nPOSTGRES_DB=i2\nPOSTGRES_PASSWORD=' + secrets.token_hex(24)
                             + '\nJWT_SECRET=' + secrets.token_hex(24)
@@ -327,11 +546,16 @@ def rehearsal(host, key, number):
                             'PGADMIN_PASSWORD=fixture\nTELEGRAM_BOT=\nTELEGRAM_CHAT_ID=\n')
     verify(host.base / 'releases' / key,key)
     shutil.copytree(host.base / 'releases' / key,folder / 'releases' / key)
-    target = Release(test,key)
-    for cmd in [['ps','-a'],['volume','ls'],['network','ls']]:
-        check(not run('docker',*cmd,'-q','--filter','label=com.docker.compose.project=' + project),
-              'Test project collision')
-    record = dict(run=number,project=project,key=key,status='active')
+    if host.edge:
+        check(isinstance(infra,str) and re.fullmatch(HEX,infra), 'Expected infra/v1 fingerprint')
+        overlay = Path('infra') / infra / 'compose.infra.yaml'
+        (folder / overlay).parent.mkdir(parents=True)
+        shutil.copyfile(host.base / overlay, folder / overlay)
+    target = Release(test,key,infra=infra)
+    ensure_unused(test)
+    record = dict(run=number,project=project,key=key,status='active',mode=test.mode,infra=infra)
+    if test.edge:
+        record['edge_id'] = run('docker','network','create','--internal',test.edge)
     owner = folder / 'owner.json'
     owner.write_text(json.dumps(record))
     try:
@@ -340,7 +564,7 @@ def rehearsal(host, key, number):
         record['status'] = 'finished'
         owner.write_text(json.dumps(record))
         cleanup(host,number)
-    (host.base / ('verified-' + key)).write_text(schema)
+    (host.base / ('verified-' + (infra or key))).write_text(schema)
 
 
 def adopt(host, key, schema):
@@ -392,28 +616,46 @@ def adopt(host, key, schema):
 
 def main(action):
     os.umask(0o077)
-    host = Host()
+    host = Host(mode=os.getenv('RELEASE_MODE','nginx'))
+    infra = os.getenv('INFRA_REF')
+    check(infra is None or (host.edge and action in ('verify', 'deploy', 'register')), 'Unexpected INFRA_REF')
+    if action in ('verify', 'deploy', 'register') and host.edge:
+        check(infra and re.fullmatch(HEX, infra), 'Expected infra/v1 fingerprint')
+    if action == 'adopt':
+        check(not host.edge, 'Import legacy installation in nginx mode')
     host.lock()
     key = os.getenv('RELEASE_REF','')
-    if action in ('deploy','verify','adopt'):
+    if action in ('deploy','verify','adopt','register'):
         space(host.base)
         check(re.fullmatch(HEX,key), 'Use a trusted manifest checksum')
         data = verify(host.base / 'releases' / key,key)
         check(data['platform'] == host.platform, 'Platform mismatch')
+        if host.edge:
+            overlay = host.base / 'infra' / infra / 'compose.infra.yaml'
+            check(infra_ref(data, key, overlay) == infra, 'Infra checksum')
         if action == 'verify':
             for image in data['images'].values():
                 run('docker','pull','--platform',host.platform,image)
             space(host.base)
-            rehearsal(host,key,os.environ['RUN_ID'])
+            rehearsal(host,key,os.environ['RUN_ID'],infra)
             return
-        schema = (host.base / ('verified-' + key)).read_text()
+        schema = (host.base / ('verified-' + (infra or key))).read_text()
+        if action == 'register':
+            check(host.edge and not os.path.lexists(host.link) and not host.pending.exists(),
+                  'Expected unmanaged Infra installation')
+            target = Release(host, key, infra=infra)
+            target.probe()
+            check(target.schema() == schema, FORWARD)
+            target.backup()
+            host.commit(target, None, schema)
+            return
         if action == 'adopt':
             adopt(host,key,schema)
             return
         check(host.state()['schema'] == schema, FORWARD)
     if action in ('deploy','rollback','recover'):
         space(host.base)
-        host.switch(action,key)
+        host.switch(action,key,infra)
     elif action == 'cleanup':
         cleanup(host,os.environ['CLEANUP_RUN_ID'])
     elif action in ('backup','backup-restore-test','backup-rotation-dry-run'):

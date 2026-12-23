@@ -15,16 +15,19 @@ from contextlib import nullcontext
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from bundle import APPS, FILES, REGISTRY, digest, seal, sha
-from release import adopt, rehearsal, Host, Release, cleanup, initialize, run, image_info
+from release import ensure_unused, adopt, rehearsal, Host, Release, cleanup, initialize, run, image_info
 
 prefix = sys.argv[1]
 assert re.fullmatch('monino-i2-[a-z0-9]+', prefix)
-assert not os.getenv('DOCKER_HOST')
+if not __debug__ or any(os.getenv(k) for k in ('DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS_VERIFY')):
+    sys.exit('Expected local Docker and enabled assertions')
 assert run('docker','context','inspect','--format','{{.Endpoints.docker.Host}}').startswith('unix://')
-base = Path(tempfile.mkdtemp(prefix='monino-i2-'))
+scratch = tempfile.TemporaryDirectory(prefix='monino-i2-')
+base = Path(scratch.name)
 project = 'monino-i2-' + secrets.token_hex(10)
 print('Temporary test project', project, flush=True)
-host = Host(base,project)
+host = Host(base,project,'infra' if '--infra' in sys.argv else 'nginx')
+ensure_unused(host)
 host.lock()
 shutil.copyfile('tests/local.env',host.envfile)
 refs = {}
@@ -52,7 +55,10 @@ def make(changes=(), broken=False, extra=False):
     compose.write_text(text)
     if broken:
         override = folder / 'docker-compose.verify.yml'
-        override.write_text(override.read_text().replace('  admin:\n','  admin:\n    command: ["false"]\n'))
+        if host.edge:
+            override.write_text(override.read_text().replace('  admin:\n', '  admin:\n    command: ["sleep", "300"]\n'))
+        else:
+            override.write_text(override.read_text().replace('  admin:\n','  admin:\n    command: ["false"]\n'))
     history = dict(migrations)
     if extra:
         history['010-incompatible'] = '1'*64
@@ -141,6 +147,10 @@ def transition(key):
 
 def test():
     baseline = make()
+    if host.edge:
+        from rehearse_infra import exercise
+        exercise(host, baseline, make, refs)
+        return
     if '--verify' in sys.argv:
         rehearsal(host,baseline,'101')
         assert (base / ('verified-' + baseline)).is_file()

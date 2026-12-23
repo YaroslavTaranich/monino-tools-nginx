@@ -78,11 +78,12 @@ class Tests(unittest.TestCase):
 
     def test_degraded_service(self):
         rel = object.__new__(Release)
-        rel.host = SimpleNamespace(project='fixture')
+        rel.host = SimpleNamespace(project='fixture', edge=None)
         rel.ids = {a:a for a in APPS}
         rel.services = {a:dict(labels={},environment={}) for a in APPS}
         items = {a:dict(Id=a,Image=a,State=dict(Health=dict(Status='healthy')),
-                        Config=dict(Labels={},Env=[]),Mounts=[],
+                        HostConfig={}, Config=dict(Labels={'com.docker.compose.project':'fixture',
+                            'com.docker.compose.service':a},Env=[]),Mounts=[],
                         NetworkSettings=dict(Networks={'fixture_app-network':{}}))
                  for a in (*APPS,'postgres')}
         items['postgres']['Mounts'].append(dict(Name='fixture_pgdata',Destination='/var/lib/postgresql/data'))
