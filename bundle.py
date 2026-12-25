@@ -1,12 +1,35 @@
 """The CI producer and offline verifier share the same bundle format."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess as sp
 import sys
 import tarfile
 import tempfile
+
+BASE = Path('/root/monino-i2')
+PARALLEL = 'monino-tools-infra'
+PARALLEL_BASE = Path('/root') / PARALLEL
+
+
+def instance_root(instance, mode):
+    if instance == 'default':
+        return BASE
+    check(instance == 'parallel' and mode == 'infra', 'Invalid release instance or mode')
+    return PARALLEL_BASE
+
+
+def private_path(root, path):
+    # Never follow a candidate scaffold into the legacy installation.
+    relative = path.relative_to(root)
+    for entry in (*reversed(relative.parents), relative):
+        part = root / entry
+        check(not part.is_symlink(), 'Linked instance path')
+        if part.exists() and not part.is_dir():
+            check(part.is_file() and part.stat().st_nlink == 1, 'Foreign instance file')
+
 
 APPS = ('api', 'admin', 'user')
 REGISTRY = 'ghcr.io/yaroslavtaranich/monino-tools-'
@@ -128,6 +151,9 @@ def stage(archive, checksum, key, root, releases):
 
 if __name__ == '__main__':
     if sys.argv[1] == 'stage':
-        stage(Path(sys.argv[2]),*sys.argv[3:6],Path('/root/monino-i2/releases'))
+        base = instance_root(os.getenv('RELEASE_INSTANCE', 'default'), os.getenv('RELEASE_MODE', 'nginx'))
+        if base == PARALLEL_BASE:
+            private_path(base, base / 'releases')
+        stage(Path(sys.argv[2]),*sys.argv[3:6],base / 'releases')
     else:
         package(Path(sys.argv[1]), sys.argv[2], sys.argv[3:])

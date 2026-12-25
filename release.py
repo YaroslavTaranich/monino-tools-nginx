@@ -10,9 +10,9 @@ import subprocess as sp
 import sys
 import tempfile
 
-from bundle import APPS, FILES, HEX, check, digest, seal, sha, verify
+from bundle import (APPS, BASE, FILES, HEX, PARALLEL, check, digest, instance_root,
+                    private_path, seal, sha, verify)
 
-BASE = Path('/root/monino-i2')
 PROJECT = 'monino-tools-nginx'
 FORWARD = 'Incompatible database or API. Stop, investigate and fix forward.'
 
@@ -118,7 +118,9 @@ class Release:
         check(re.fullmatch(HEX, key), 'Expected trusted release.json SHA-256')
         self.host, self.key = host, key
         self.folder = host.base / 'releases' / key
-        self.data = verify(self.folder, key, legacy)
+        if host.parallel:
+            private_path(host.base, self.folder)
+        self.data = verify(self.folder, key, legacy and not host.parallel)
         check(self.data['platform'] == host.platform, 'Wrong platform')
         self.env = dict(PATH=os.environ['PATH'], HOME=os.environ['HOME'],
                         COMPOSE_PROJECT_NAME=host.project, COMPOSE_ENV_FILES=str(host.envfile),
@@ -129,6 +131,8 @@ class Release:
         if host.edge:
             check(isinstance(infra, str) and re.fullmatch(HEX, infra), 'Expected infra/v1 fingerprint')
             self.overlay = host.base / 'infra' / infra / 'compose.infra.yaml'
+            if host.parallel:
+                private_path(host.base, self.overlay)
             self.env['EDGE_NETWORK'] = host.edge
             self.env['COMPOSE_FILE'] += ':' + str(self.overlay)
             if host.test:
@@ -168,6 +172,10 @@ class Release:
         model = json.loads(self.compose('config', '--format', 'json'))
         self.services = model['services']
         validate_model(host, model)
+        if host.parallel:
+            check(not any(self.services['user']['environment'].get(k)
+                          for k in ('TELEGRAM_BOT', 'TELEGRAM_CHAT_ID')), 'Candidate notifications enabled')
+            check(self.services['api']['environment']['POSTGRES_HOST'] == 'postgres', 'Foreign database')
         for app in APPS:
             spec = self.services[app]
             check('build' not in spec and spec['image'] == self.env[app.upper() + '_IMAGE'], 'Image override')
@@ -199,6 +207,8 @@ class Release:
         project = self.host.project
         private = project + '_app-network'
         networks = json.loads(run('docker', 'network', 'inspect', private, self.host.edge))
+        if self.host.parallel:
+            validate_edge(networks[1], project)
         volumes = json.loads(run('docker', 'volume', 'inspect', project+'_pgdata', project+'_static-data'))
         result = {}
         for net in networks:
@@ -323,7 +333,9 @@ class Release:
         self.live()
         self.compose('exec','-T','-e','PROBE_FIXTURE=' + ('1' if self.host.test else ''),
                      'api','node','-',input=(self.folder / 'probe.js').read_bytes())
-        if not self.host.test:
+        if self.host.parallel:
+            candidate_smoke()
+        elif not self.host.test:
             self.script('smoke-test', **credentials('SMOKE_'))
 
     def changed(self, other):
@@ -337,14 +349,47 @@ class Release:
         self.script('create-backup', BACKUP_ROOT=str(self.host.backups))
 
 
+def candidate_smoke():
+    # The old public nginx may be healthy while the loopback Caddy is down.
+    for host, path, code in [('moninotools.ru', '/', '200'), ('admin.moninotools.ru', '/healthz', '200'),
+                             ('api.moninotools.ru', '/health', '200'), ('api.moninotools.ru', '/tools', '200'),
+                             ('api.moninotools.ru', '/auth/profile', '401')]:
+        actual = run('curl', '--disable', '--silent', '--show-error', '--noproxy', '*',
+                     '--connect-to', host + ':443:127.0.0.1:18443', '--max-time', '15',
+                     '--output', '/dev/null', '--write-out', '%{http_code}', 'https://' + host + path,
+                     env={'PATH': os.environ['PATH']})
+        check(actual == code, 'Candidate HTTPS mismatch')
+
+
+def validate_edge(edge, project, fresh=False):
+    check(edge['Name'] == 'edge-monino' and edge['Driver'] == 'bridge', 'Unexpected edge network')
+    members = list(edge.get('Containers') or {})
+    if not members:
+        return
+    for item in json.loads(run('docker', 'inspect', *members)):
+        labels = item['Config']['Labels'] or {}
+        owner = labels.get('com.docker.compose.project')
+        check(owner != PROJECT, 'Legacy project on candidate edge')
+        if not fresh and owner == project:
+            continue
+        net = item['NetworkSettings']['Networks']['edge-monino']
+        names = set(net.get('Aliases') or []) | set(net.get('DNSNames') or []) | {item['Name'].lstrip('/')}
+        check(not names.intersection({*APPS, *('monino-' + app for app in APPS)}), 'Edge alias collision')
+
+
 def credentials(prefix):
     return {k:v for k,v in os.environ.items() if k.startswith(prefix)}
 
 
 class Host:
-    def __init__(self, base=BASE, project=PROJECT, mode='nginx'):
+    def __init__(self, base=BASE, project=PROJECT, mode='nginx', *, instance='default'):
+        root = instance_root(instance, mode)
+        self.parallel = instance == 'parallel'
+        if self.parallel:
+            check(base == BASE and project == PROJECT, 'Fixed parallel instance')
+            base, project = root, PARALLEL
         self.base, self.project = base, project
-        self.test = project != PROJECT
+        self.test = not self.parallel and project != PROJECT
         check(not self.test or re.fullmatch(r'monino-i2-[a-f0-9]{20}', project), 'Test project')
         check(mode in ('nginx','infra'), 'Invalid release mode')
         self.mode = mode
@@ -352,16 +397,22 @@ class Host:
         if mode == 'infra':
             self.edge = (project + '-' if self.test else '') + 'edge-monino'
         self.platform = platform()
-        self.envfile = base / 'runtime.env' if self.test else base.parent / PROJECT / '.env'
-        self.backups = base / 'backups' if self.test else base.parent / PROJECT / 'backups'
-        self.link = base / 'current' if self.test else base.parent / 'monino-tools-current'
+        separate = self.test or self.parallel
+        self.envfile = base / 'runtime.env' if separate else base.parent / PROJECT / '.env'
+        self.backups = base / 'backups' if separate else base.parent / PROJECT / 'backups'
+        self.link = base / 'current' if separate else base.parent / 'monino-tools-current'
         self.pending = base / 'pending.json'
         self.resolve = lambda ref: ref
 
     def saved_tag(self, ref):
-        return (self.project if self.test else 'monino-i2') + '-saved:' + ref[7:]
+        return (self.project if self.test or self.parallel else 'monino-i2') + '-saved:' + ref[7:]
 
     def lock(self):
+        if self.parallel:
+            for name in ('lock', 'runtime.env', 'releases', 'backups', 'generations', 'checks',
+                         'pending.json', 'pending.tmp', 'prepared.json', 'infra'):
+                private_path(self.base, self.base / name)
+            check(self.envfile.is_file(), 'Missing runtime.env')
         self.fd = (self.base / 'lock').open('a')
         fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
@@ -371,6 +422,11 @@ class Host:
               and not dest.parent.is_symlink() and not (dest.parent / 'state.json').is_symlink(), 'Foreign current')
         state = json.loads((dest.parent / 'state.json').read_text())
         check(state.get('mode', 'nginx') == self.mode, 'Release mode mismatch')
+        parallel = self.parallel
+        check(state.get('instance') == (PARALLEL if parallel else None), 'Release instance mismatch')
+        if parallel:
+            check(re.fullmatch(HEX, state['current']) and dest.is_symlink()
+                  and os.readlink(dest) == str(self.base / 'releases' / state['current']), 'Foreign instance link')
         if self.edge:
             check(dest.parent.name == fingerprint(state), 'Generation checksum')
         check(dest.resolve() == self.base.resolve() / 'releases' / state['current'], 'Pointer drift')
@@ -380,6 +436,8 @@ class Host:
     def commit(self, target, previous, schema):
         state = dict(current=target.key, previous=previous.key if previous else None,
                      schema=schema, env=digest(self.envfile), mode=self.mode)
+        if self.parallel:
+            state['instance'] = self.project
         if self.edge:
             state.update(current_infra=target.infra, previous_infra=previous.infra if previous else None,
                          resources=target.resources(), generation=secrets.token_hex(12))
@@ -399,6 +457,7 @@ class Host:
         previous = Release(self, state['previous'], True, state.get('previous_infra')) if state['previous'] else None
         if action == 'recover':
             journal = json.loads(self.pending.read_text())
+            check(journal.get('instance') == (PARALLEL if self.parallel else None), 'Foreign journal')
             origin = (journal['from'], journal.get('from_infra'))
             destination = (journal['to'], journal.get('to_infra'))
             active = (current.key, current.infra)
@@ -435,12 +494,17 @@ class Host:
         if (current.key, current.infra) == (target.key, target.infra):
             current.probe()
             return
+        if self.parallel:
+            candidate_smoke()
         apps = target.changed(current)
         current.backup()
         space(self.base)
         temp = self.pending.with_suffix('.tmp')
-        temp.write_text(json.dumps({'from':current.key, 'to':target.key, 'apps':apps,
-                                    'from_infra':current.infra, 'to_infra':target.infra}))
+        journal = {'from':current.key, 'to':target.key, 'apps':apps,
+                   'from_infra':current.infra, 'to_infra':target.infra}
+        if self.parallel:
+            journal['instance'] = self.project
+        temp.write_text(json.dumps(journal))
         temp.replace(self.pending)
         try:
             if action == 'deploy' and 'api' in apps:
@@ -460,6 +524,10 @@ class Host:
         state = self.state()
         current = Release(self, state['current'], True, state.get('current_infra'))
         current.live(require_app_health=False)
+        if self.parallel:
+            check(action == 'backup', 'Remote schedules require separate Infra storage')
+            current.backup()
+            return
         extra = credentials('YANDEX_WEBDAV_')
         if action == 'backup':
             with tempfile.TemporaryDirectory(dir=self.base) as staging:
@@ -502,6 +570,7 @@ def cleanup(host, number):
     check(not folder.is_symlink() and folder.is_dir(), 'Unknown verify ID')
     record = json.loads((folder / 'owner.json').read_text())
     check(record['run'] == number and record['status'] == 'finished', 'Foreign or active verify')
+    check(record.get('instance') == (PARALLEL if host.parallel else None), 'Foreign verify instance')
     test = Host(folder,record['project'],record.get('mode','nginx'))
     check(test.test, 'Not a test')
     test.resolve = host.resolve
@@ -554,6 +623,8 @@ def rehearsal(host, key, number, infra=None):
     target = Release(test,key,infra=infra)
     ensure_unused(test)
     record = dict(run=number,project=project,key=key,status='active',mode=test.mode,infra=infra)
+    if host.parallel:
+        record['instance'] = PARALLEL
     if test.edge:
         record['edge_id'] = run('docker','network','create','--internal',test.edge)
     owner = folder / 'owner.json'
@@ -614,18 +685,71 @@ def adopt(host, key, schema):
     host.commit(legacy,None,schema)
 
 
+def preparation(target):
+    return dict(instance=target.host.project, key=target.key, infra=target.infra,
+                resources=target.resources(), env=digest(target.host.envfile))
+
+
+def prepare_instance(target):
+    """Reserve fresh resources. Restore data separately, without starting the API."""
+    host = target.host
+    marker = host.base / 'prepared.json'
+    check(host.parallel and not os.path.lexists(marker), 'Already prepared')
+    for cmd in (('ps', '-a'), ('network', 'ls'), ('volume', 'ls')):
+        names = run('docker', *cmd, '--format', '{{.Names}}' if cmd[0] == 'ps' else '{{.Name}}')
+        check(host.project not in names and not run('docker', *cmd, '-q', '--filter',
+              'label=com.docker.compose.project=' + host.project), 'Occupied candidate resources')
+    validate_edge(json.loads(run('docker', 'network', 'inspect', host.edge))[0], host.project, fresh=True)
+    target.compose('create', '--no-build', '--pull', 'never', 'postgres', 'api')
+    target.compose('up', '-d', '--no-deps', '--no-build', '--pull', 'never', '--wait', 'postgres')
+    check_restore_stage(target)
+    with marker.open('x') as output:
+        json.dump(preparation(target), output)
+
+
+def check_restore_stage(target):
+    items = target.inspect('postgres', 'api')
+    ids = run('docker', 'ps', '-aq', '--no-trunc', '--filter',
+              'label=com.docker.compose.project=' + target.host.project)
+    check(set(ids.split()) == {i['Id'] for i in items.values()}, 'Unexpected restore containers')
+    check(items['api']['State']['Status'] == 'created'
+          and items['postgres']['State']['Health']['Status'] == 'healthy', 'Unexpected restore stage')
+    for app, item in items.items():
+        check(item['Image'] == target.ids[app]
+              and item['Config']['Labels']['com.docker.compose.project'] == target.host.project,
+              'Foreign restore container')
+        name, dest = MOUNTS[app]
+        check(len(item['Mounts']) == 1 and item['Mounts'][0].get('Name') == target.host.project + '_' + name
+              and item['Mounts'][0]['Destination'] == dest, 'Foreign restore volume')
+    target.connections('postgres', items['postgres'], target.resources())
+
+
+def check_prepared(target):
+    marker = target.host.base / 'prepared.json'
+    check(json.loads(marker.read_text()) == preparation(target), 'Prepared instance drift')
+
+
 def main(action):
     os.umask(0o077)
-    host = Host(mode=os.getenv('RELEASE_MODE','nginx'))
+    host = Host(mode=os.getenv('RELEASE_MODE','nginx'), instance=os.getenv('RELEASE_INSTANCE','default'))
     infra = os.getenv('INFRA_REF')
-    check(infra is None or (host.edge and action in ('verify', 'deploy', 'register')), 'Unexpected INFRA_REF')
-    if action in ('verify', 'deploy', 'register') and host.edge:
+    selected = ('verify', 'deploy', 'register')
+    if host.parallel:
+        selected += ('prepare', 'start-restored')
+    check(infra is None or (host.edge and action in selected), 'Unexpected INFRA_REF')
+    if action in selected and host.edge:
         check(infra and re.fullmatch(HEX, infra), 'Expected infra/v1 fingerprint')
     if action == 'adopt':
         check(not host.edge, 'Import legacy installation in nginx mode')
     host.lock()
     key = os.getenv('RELEASE_REF','')
-    if action in ('deploy','verify','adopt','register'):
+    if host.parallel:
+        check(run('docker', 'compose', 'version', '--short').lstrip('v') == '5.4.0', 'Compose version')
+        check(action == 'recover' or not os.path.lexists(host.pending), 'Pending operation')
+        if infra:
+            private_path(host.base, host.base / 'infra' / infra / 'compose.infra.yaml')
+            private_path(host.base, host.base / ('verified-' + infra))
+    if action in selected or action == 'adopt':
         space(host.base)
         check(re.fullmatch(HEX,key), 'Use a trusted manifest checksum')
         data = verify(host.base / 'releases' / key,key)
@@ -640,10 +764,26 @@ def main(action):
             rehearsal(host,key,os.environ['RUN_ID'],infra)
             return
         schema = (host.base / ('verified-' + (infra or key))).read_text()
+        check(re.fullmatch(HEX, schema), 'Invalid verification marker')
+        if action in ('prepare', 'start-restored', 'register') and host.parallel:
+            check(not os.path.lexists(host.link), 'Expected unmanaged Infra installation')
+            target = Release(host, key, infra=infra)
+            if action == 'prepare':
+                prepare_instance(target)
+                return
+            check_prepared(target)
+            if action == 'start-restored':
+                check_restore_stage(target)
+                check(target.schema() == schema, FORWARD)
+                for app in APPS:
+                    target.start(app)
+                target.live()
+                return
         if action == 'register':
             check(host.edge and not os.path.lexists(host.link) and not host.pending.exists(),
                   'Expected unmanaged Infra installation')
-            target = Release(host, key, infra=infra)
+            if not host.parallel:
+                target = Release(host, key, infra=infra)
             target.probe()
             check(target.schema() == schema, FORWARD)
             target.backup()
