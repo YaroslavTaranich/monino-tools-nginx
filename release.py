@@ -265,7 +265,7 @@ class Release:
                 expected_mounts.append((project + '_' + name, dest))
             check(len(mounts) == len(item['Mounts']) and mounts == expected_mounts, 'Volume drift')
 
-    def live(self, require_app_health=True):
+    def live(self, require_app_health=True, *, replacing=None):
         items = self.inspect('postgres', *APPS)
         resources = self.resources() if self.host.edge else {}
         if self.host.edge:
@@ -275,7 +275,9 @@ class Release:
         if self.host.edge and self.host.link.is_symlink():
             check(resources == self.host.state()['resources'], 'Resource replacement')
         for app, item in items.items():
-            if app == 'postgres' or require_app_health:
+            if replacing is not None:
+                check(item['State']['Status'] == 'running', 'Not running ' + app)
+            if app == 'postgres' or (require_app_health and app != replacing):
                 check(item['State']['Health']['Status'] == 'healthy', 'Unhealthy ' + app)
             self.connections(app, item, resources)
             if self.host.edge:
@@ -349,16 +351,33 @@ class Release:
         self.script('create-backup', BACKUP_ROOT=str(self.host.backups))
 
 
-def candidate_smoke():
-    # The old public nginx may be healthy while the loopback Caddy is down.
-    for host, path, code in [('moninotools.ru', '/', '200'), ('admin.moninotools.ru', '/healthz', '200'),
-                             ('api.moninotools.ru', '/health', '200'), ('api.moninotools.ru', '/tools', '200'),
-                             ('api.moninotools.ru', '/auth/profile', '401')]:
-        actual = run('curl', '--disable', '--silent', '--show-error', '--noproxy', '*',
+def candidate_get(host, path, status=200, body=None):
+    # Keep raw bytes: run() strips whitespace, which would accept a trailing LF.
+    result = sp.run(['curl', '--disable', '--silent', '--show-error', '--noproxy', '*',
                      '--connect-to', host + ':443:127.0.0.1:18443', '--max-time', '15',
-                     '--output', '/dev/null', '--write-out', '%{http_code}', 'https://' + host + path,
-                     env={'PATH': os.environ['PATH']})
-        check(actual == code, 'Candidate HTTPS mismatch')
+                     '--output', '/dev/null' if body is None else '-', '--write-out', '%{http_code}',
+                     'https://' + host + path], check=True, stdout=sp.PIPE, stderr=sp.PIPE,
+                    env={'PATH': os.environ['PATH']})
+    check(result.stdout == (body or b'') + str(status).encode(), 'Candidate HTTPS mismatch ' + host + path)
+
+
+def candidate_smoke(replacing=None):
+    check(replacing is None or replacing in APPS, 'Unknown rollback service')
+    user, admin, api = 'moninotools.ru', 'admin.moninotools.ru', 'api.moninotools.ru'
+    for host in (user, admin, api):
+        candidate_get(host, '/.well-known/taranich-infra/monino-candidate', body=b'monino-tools-infra/v1')
+    if replacing == 'api':
+        # The SSR home page depends on API. Check a known public asset directly.
+        candidate_get(user, '/google7aa72a5db32a741f.html',
+                      body=b'google-site-verification: google7aa72a5db32a741f.html')
+    elif replacing != 'user':
+        candidate_get(user, '/')
+    if replacing != 'admin':
+        candidate_get(admin, '/healthz')
+    if replacing != 'api':
+        candidate_get(api, '/health')
+        candidate_get(api, '/tools')
+        candidate_get(api, '/auth/profile', 401)
 
 
 def validate_edge(edge, project, fresh=False):
@@ -489,14 +508,18 @@ class Host:
         compatible(current, target)
         if self.edge:
             check(current.services['postgres'] == target.services['postgres'], 'Database maintenance required')
-        current.live(require_app_health=action != 'rollback')
+        apps = target.changed(current)
+        replacing = apps[0] if self.parallel and action == 'rollback' and len(apps) == 1 else None
+        if self.parallel:
+            current.live(replacing=replacing)
+        else:
+            current.live(require_app_health=action != 'rollback')
         check(current.schema() == state['schema'], FORWARD)
         if (current.key, current.infra) == (target.key, target.infra):
             current.probe()
             return
         if self.parallel:
-            candidate_smoke()
-        apps = target.changed(current)
+            candidate_smoke(replacing)
         current.backup()
         space(self.base)
         temp = self.pending.with_suffix('.tmp')
