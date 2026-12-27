@@ -361,7 +361,7 @@ class Release:
 # This User revision renders / via an uncached GET to api:3000/category.
 # Observe a new established connection from the renderer before opening the
 # independent API probe. Do not infer causality from a failing proxy response.
-DEPENDENCY_PROBE = rb"""
+DEPENDENCY_PROBE = r"""
 const fs = require('fs'), http = require('http'), assert = require('assert');
 const api = process.argv[2];
 assert.equal(require('net').isIP(api), 4);
@@ -396,7 +396,7 @@ function pending(url, address) {
   assert(opened.some(peer => connections().has(peer)));
   process.stdout.write('dependency confirmed', () => process.exit(0));
 })().catch(() => process.exit(4));
-"""
+""".encode("utf-8")
 
 
 def confirm_user_dependency(release, items):
