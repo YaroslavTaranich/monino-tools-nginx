@@ -31,15 +31,16 @@ def cli(action, rel=None, *, fail=None, number=None):
     cmd = ['/lab/controller/'+action+'.sh'] if action in ('deploy','rollback') else [
         sys.executable, '-B', '/lab/controller/release.py', action]
     result = sp.run(cmd, env=env, capture_output=True, timeout=600)
-    if fail:
-        check(result.returncode != 0 and fail.encode() in result.stderr, 'Wrong refusal: '+action+' '+fail)
-    elif result.returncode:
+    if fail and result.returncode and fail.encode() in result.stderr:
+        print(action, 'refused: '+fail)
+        return
+    if result.returncode or fail:
         # Diagnostics limited to controller source locations and known errors.
         for line in result.stderr.decode(errors='replace').splitlines():
             if line.startswith(('  File "/lab/controller/', 'ValueError:', 'Operation failed')):
                 print(line[:120])
         raise RuntimeError('failed: '+action)
-    print(action, 'refused: '+fail if fail else 'OK')
+    print(action, 'OK')
 
 
 def image(app, source, version=None):
@@ -183,6 +184,68 @@ def break_app(app, cid):
     print('upstream failure confirmed',app,result.returncode,result.stdout)
 
 
+def wait_health(cid, expected):
+    deadline = time.monotonic() + 155
+    while time.monotonic() < deadline:
+        state = json.loads(docker('inspect', '-f', '{{json .State}}', cid))
+        check(state['Status'] == 'running', 'container no longer running')
+        if state['Health']['Status'] == expected:
+            if expected == 'unhealthy':
+                print('Timeout evidence', [(r['ExitCode'], 'timeout' in r['Output'].lower())
+                                           for r in state['Health']['Log'][-3:]])
+            print('User', expected, 'failing streak', state['Health']['FailingStreak'])
+            return
+        time.sleep(2)
+    raise RuntimeError('User health timeout: ' + expected)
+
+
+def sustained_failure(baseline, variant, check_state):
+    host = variant.host
+    cli('deploy', variant)
+    initial = candidate_state(variant)
+    user, api = initial['user'][0], initial['api'][0]
+    state = host.state()
+    backups = set(host.backups.iterdir())
+
+    def refused():
+        cli('rollback', fail='User dependency not confirmed')
+        check(host.state() == state and not host.pending.exists(), 'refusal changed generation')
+        check(set(host.backups.iterdir()) == backups, 'backup before dependency confirmation')
+        check(variant.live(require_app_health=False) == {k:v[0] for k,v in initial.items()},
+              'refusal changed containers')
+        check_state()
+
+    # Real, independent User outage with a healthy API. Identical timeout history.
+    break_app('user', user)
+    wait_health(user, 'unhealthy')
+    check(docker('inspect', '-f', '{{.State.Health.Status}}', api) == 'healthy', 'expected healthy API')
+    refused()
+    docker('kill', '--signal=CONT', user)
+    wait_health(user, 'healthy')
+    variant.probe()
+
+    break_app('api', api)
+    wait_health(user, 'unhealthy')
+    print('API health during dependency failure', docker('inspect', '-f', '{{.State.Health.Status}}', api))
+    # When both processes hang, the renderer cannot make a new API request.
+    docker('kill', '--signal=STOP', user)
+    refused()
+    docker('kill', '--signal=CONT', user)
+    time.sleep(2)
+    check(docker('inspect', '-f', '{{.State.Health.Status}}', user) == 'unhealthy', 'expected dependent failure')
+    cli('rollback')
+    now = candidate_state(baseline)
+    check({k for k in now if now[k] != initial[k]} == {'api'} and now['api'][1] != initial['api'][1],
+          'unexpected replacement after long failure')
+    result = host.state()
+    check((result['current'], result['previous']) == (baseline.key, variant.key), 'generation drift')
+    new_backup, = set(host.backups.iterdir()) - backups
+    run('./verify-backup.sh', str(new_backup), cwd=baseline.folder, env=baseline.env)
+    baseline.probe()
+    check_state()
+    print('Sustained API outage rollback and independent User failure checks OK')
+
+
 def exercise(host, baseline, variants, old, before, backup):
     def check_state():
         inspect_state(host.base, 'infra', instance='parallel')
@@ -269,6 +332,7 @@ def exercise(host, baseline, variants, old, before, backup):
     cli('recover')
     baseline.live()
     check_state()
+    sustained_failure(baseline, variants['api'], check_state)
     print('Recovery, data, old current, container identity and TLS OK')
 
 

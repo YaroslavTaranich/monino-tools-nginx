@@ -122,3 +122,60 @@ class Parallel(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(build(Path(tmp)/'previous',PREVIOUS),
                              '2c9459e2514ce4e1220047ac894559c387cb8698090af938e4dac9fc06ebbfaa')
+
+
+class Dependency(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        self.health = dict(Status='unhealthy', Log=[
+            dict(ExitCode=-1, Output='Health check exceeded timeout (10s)') for _ in range(3)])
+        self.config = dict(Test=['CMD', 'node', 'probe'], Timeout=10_000_000_000, Retries=3)
+        self.items = {
+            'user': dict(Id='current-user', State=dict(Health=self.health), Config=dict(Healthcheck=self.config)),
+            'api': dict(NetworkSettings=dict(Networks={'edge-monino': dict(IPAddress='172.20.0.5')})),
+        }
+        self.release = SimpleNamespace(
+            host=SimpleNamespace(edge='edge-monino'),
+            env=dict(USER_COMMIT='6f99d66dcb3428f91befc5310692c0dc4718285a'),
+            services={'user': dict(environment=dict(INTERNAL_API_URL='http://api:3000/'),
+                                   healthcheck=dict(test=self.config['Test']))})
+
+    def test_wrong_evidence(self):
+        from release import confirm_user_dependency
+        for target, change in [(self.health, dict(Status='starting')),
+                               (self.health, dict(Log=self.health['Log'][:2])),
+                               (self.health['Log'][1], dict(ExitCode=1)),
+                               (self.health['Log'][2], dict(Output='connection refused')),
+                               (self.config, dict(Test=['CMD', 'true'])),
+                               (self.config, dict(Timeout=1)),
+                               (self.release.env, dict(USER_COMMIT='a'*40))]:
+            with self.subTest(change=change), patch.dict(target, change), patch('release.run') as run:
+                with self.assertRaisesRegex(ValueError, 'Unexplained'):
+                    confirm_user_dependency(self.release, self.items)
+                run.assert_not_called()
+
+    def test_live_evidence_required(self):
+        from release import confirm_user_dependency, DEPENDENCY_PROBE
+        from subprocess import CalledProcessError, TimeoutExpired
+        for result in [CalledProcessError(1, 'docker'), TimeoutExpired('docker', 15), '']:
+            with patch('release.run', side_effect=[result]), self.assertRaisesRegex(ValueError, 'not confirmed'):
+                confirm_user_dependency(self.release, self.items)
+        with patch('release.run', return_value='dependency confirmed') as run:
+            confirm_user_dependency(self.release, self.items)
+            run.assert_called_once_with('docker', 'exec', '-i', 'current-user', 'node', '-', '172.20.0.5',
+                                        input=DEPENDENCY_PROBE, timeout=15)
+
+    def test_wait_for_original_user(self):
+        import json
+        from release import wait_user_health
+        def state(status):
+            return json.dumps([dict(State=dict(Status='running', Health=dict(Status=status)))])
+        with patch('release.run', side_effect=[state('unhealthy'), state('healthy')]) as run, \
+                patch('release.time.sleep') as sleep:
+            wait_user_health('original-id')
+            sleep.assert_called_once_with(2)
+            for call in run.call_args_list:
+                self.assertEqual(call.args, ('docker', 'inspect', 'original-id'))
+        with patch('release.run', return_value=state('unhealthy')), \
+                patch('release.time.monotonic', side_effect=[0, 66]), self.assertRaisesRegex(ValueError, 'recover'):
+            wait_user_health('original-id')
