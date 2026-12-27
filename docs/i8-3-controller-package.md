@@ -1,5 +1,9 @@
 # I8.3 · Отдельная поставка контроллера Monino Tools
 
+Исторический отчёт. Для нового профиля и сборки по умолчанию см.
+[второй экземпляр](i83-monino-parallel.md). Ограничение одного проекта
+на daemon ниже относится к ac7a31b.
+
 23.12.2026. Локальная ветка `codex/i8-3-controller-package`. Источник всех
 четырёх файлов — принятый main `ac7a31b125f165cb369a72ea4dceb9bb51998ec4`.
 Это идентификатор контроллера, он не меняется при коммите инструментов.
@@ -14,8 +18,8 @@ CalVer 2026.12.21.1. Этап открыт до решения Infra.
 set -euo pipefail
 work=$(mktemp -d)
 out="$work/controller"
-python3 -B controller_package.py build "$out" > "$work/controller.sha256"
-python3 -B controller_package.py verify "$out"
+python3 -B controller_package.py build "$out" --commit ac7a31b125f165cb369a72ea4dceb9bb51998ec4 > "$work/controller.sha256"
+python3 -B controller_package.py verify "$out" --commit ac7a31b125f165cb369a72ea4dceb9bb51998ec4
 cat "$work/controller.sha256"
 ```
 

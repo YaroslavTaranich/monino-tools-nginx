@@ -18,7 +18,7 @@ from release import Host, PROJECT, infra_ref
 ROOT = package.ROOT
 INFRA = ROOT.parent / 'taranich-infra'
 CATALOG = INFRA / 'environments/local/releases' / PROJECT / '2026.12.21.1.json'
-MANIFEST_SHA = '2c9459e2514ce4e1220047ac894559c387cb8698090af938e4dac9fc06ebbfaa'
+MANIFEST_SHA = '51483c6dac2b662ab4377a69b7c3ab8160a5e4ad26dce57c4d41093db8118773'
 
 
 class Temporary(unittest.TestCase):
@@ -242,3 +242,22 @@ class State(Temporary):
                           str(self.base), '--mode', 'infra'], capture_output=True)
         self.assertEqual(checked.returncode, 0, checked.stderr)
         self.assertIn(b'without previous', checked.stdout)
+
+    @unittest.skipUnless(CATALOG.is_file(), 'local Infra catalog required')
+    def test_published_parallel_snapshot(self):
+        instance = 'monino-tools-infra'
+        self.base = self.root / instance
+        self.base.mkdir()
+        target = self.published()
+        env = self.base / 'runtime.env'
+        env.write_text('SYNTHETIC=1\n')
+        (self.base / ('verified-' + target.infra)).write_text(self.schema)
+        inventory = {name.replace(PROJECT, instance): value for name, value in target.resources().items()}
+        marker = self.base / 'prepared.json'
+        marker.write_text(json.dumps(dict(instance=instance, key=target.key, infra=target.infra,
+                                          resources=inventory, env=digest(env))))
+        options = dict(instance='parallel', register=True, key=target.key, ref=target.infra)
+        inspect_state(self.base, 'infra', **options)
+        env.write_text('SYNTHETIC=2\n')
+        with self.assertRaisesRegex(ValueError, 'Prepared instance drift'):
+            inspect_state(self.base, 'infra', **options)
