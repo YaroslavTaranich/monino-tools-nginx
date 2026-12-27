@@ -9,6 +9,7 @@ import shutil
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 from bundle import (APPS, BASE, FILES, HEX, PARALLEL, check, digest, instance_root,
                     private_path, seal, sha, verify)
@@ -274,10 +275,14 @@ class Release:
             check(set(members.split()) == {item['Id'] for item in items.values()}, 'Unexpected project container')
         if self.host.edge and self.host.link.is_symlink():
             check(resources == self.host.state()['resources'], 'Resource replacement')
+        verify_dependency = False
         for app, item in items.items():
             if replacing is not None:
                 check(item['State']['Status'] == 'running', 'Not running ' + app)
-            if app == 'postgres' or (require_app_health and app != replacing):
+            if (app == 'user' and replacing == 'api' and self.host.parallel
+                    and item['State']['Health']['Status'] == 'unhealthy'):
+                verify_dependency = True
+            elif app == 'postgres' or (require_app_health and app != replacing):
                 check(item['State']['Health']['Status'] == 'healthy', 'Unhealthy ' + app)
             self.connections(app, item, resources)
             if self.host.edge:
@@ -299,6 +304,8 @@ class Release:
         for app, volume, dest in [('postgres','pgdata','/var/lib/postgresql/data'),('api','static-data','/app/static')]:
             check(any(m.get('Name') == self.host.project + '_' + volume and m['Destination'] == dest
                       for m in items[app]['Mounts']), 'Volume drift')
+        if verify_dependency:
+            confirm_user_dependency(self, items)
         return {k:v['Id'] for k,v in items.items()}
 
     def recovery_check(self, candidate, apps, state):
@@ -349,6 +356,80 @@ class Release:
 
     def backup(self):
         self.script('create-backup', BACKUP_ROOT=str(self.host.backups))
+
+
+# This User revision renders / via an uncached GET to api:3000/category.
+# Observe a new established connection from the renderer before opening the
+# independent API probe. Do not infer causality from a failing proxy response.
+DEPENDENCY_PROBE = rb"""
+const fs = require('fs'), http = require('http'), assert = require('assert');
+const api = process.argv[2];
+assert.equal(require('net').isIP(api), 4);
+const remote = Buffer.from(api.split('.').map(Number)).reverse().toString('hex').toUpperCase() + ':0BB8';
+function connections() {
+  return new Set(fs.readFileSync('/proc/net/tcp', 'utf8').trim().split('\n').slice(1)
+    .map(line => line.trim().split(/\s+/))
+    .filter(fields => fields[2] === remote && fields[3] === '01')
+    .map(fields => fields[1]));
+}
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const local = 'http://127.0.0.1:3000';
+function pending(url, address) {
+  const request = http.get(url, {agent:false}, () => process.exit(2));
+  request.on('error', () => process.exit(3));
+  request.on('socket', socket => socket.on('connect', () => assert.equal(socket.remoteAddress, address)));
+  return request;
+}
+(async () => {
+  const before = connections();
+  const home = pending(local + '/', '127.0.0.1');
+  await sleep(1500);
+  const opened = [...connections()].filter(peer => !before.has(peer));
+  assert(opened.length > 0);
+  const category = pending('http://api:3000/category', api);
+  const page = await fetch(local + '/delivery', {redirect:'error', signal:AbortSignal.timeout(3000)});
+  assert.equal(page.status, 200);
+  assert((await page.text()).includes('Доставка инструмента'));
+  await sleep(4000);
+  assert(home.socket.bytesWritten && category.socket.bytesWritten);
+  assert(!home.socket.connecting && !category.socket.connecting);
+  assert(opened.some(peer => connections().has(peer)));
+  process.stdout.write('dependency confirmed', () => process.exit(0));
+})().catch(() => process.exit(4));
+"""
+
+
+def confirm_user_dependency(release, items):
+    user = items['user']
+    health = user['State']['Health']
+    config = user['Config']['Healthcheck']
+    logs = health.get('Log', [])[-3:]
+    check(release.env['USER_COMMIT'] == '6f99d66dcb3428f91befc5310692c0dc4718285a'
+          and release.services['user']['environment']['INTERNAL_API_URL'] == 'http://api:3000/'
+          and config['Test'] == release.services['user']['healthcheck']['test']
+          and config['Timeout'] == 10_000_000_000 and config['Retries'] == 3
+          and health['Status'] == 'unhealthy' and len(logs) == 3
+          and all(row['ExitCode'] == -1 and 'timeout' in row['Output'].lower() for row in logs),
+          'Unexplained User health failure')
+    api = items['api']['NetworkSettings']['Networks'][release.host.edge]['IPAddress']
+    try:
+        evidence = run('docker', 'exec', '-i', user['Id'], 'node', '-', api,
+                       input=DEPENDENCY_PROBE, timeout=15)
+    except (sp.CalledProcessError, sp.TimeoutExpired) as error:
+        raise ValueError('User dependency not confirmed') from error
+    check(evidence == 'dependency confirmed', 'User dependency not confirmed')
+
+
+def wait_user_health(cid):
+    # Docker polls / every 30s. A pending check may first consume its 10s timeout.
+    deadline = time.monotonic() + 65
+    while True:
+        state = json.loads(run('docker', 'inspect', cid))[0]['State']
+        check(state['Status'] == 'running', 'User stopped')
+        if state['Health']['Status'] == 'healthy':
+            return
+        check(time.monotonic() < deadline, 'User did not recover')
+        time.sleep(2)
 
 
 def candidate_get(host, path, status=200, body=None):
@@ -511,7 +592,7 @@ class Host:
         apps = target.changed(current)
         replacing = apps[0] if self.parallel and action == 'rollback' and len(apps) == 1 else None
         if self.parallel:
-            current.live(replacing=replacing)
+            running = current.live(replacing=replacing)
         else:
             current.live(require_app_health=action != 'rollback')
         check(current.schema() == state['schema'], FORWARD)
@@ -535,6 +616,8 @@ class Host:
             check(target.schema() == state['schema'], FORWARD)
             for app in apps:
                 target.start(app)
+            if replacing == 'api':
+                wait_user_health(running['user'])
             target.probe()
             check(target.schema() == state['schema'], FORWARD)
             self.commit(target, current, state['schema'])
