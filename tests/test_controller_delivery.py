@@ -18,7 +18,7 @@ from release import Host, PROJECT, infra_ref
 ROOT = package.ROOT
 INFRA = ROOT.parent / 'taranich-infra'
 CATALOG = INFRA / 'environments/local/releases' / PROJECT / '2026.12.21.1.json'
-MANIFEST_SHA = '871ad911683df23e0b3708b2161cc093111d112df9cbd5023bde72411b008fa1'
+MANIFEST_SHA = '0b9be7c5e651c95d0e9dc303778229b2b845b206be3e0f52d02e80a4254df42a'
 
 
 class Temporary(unittest.TestCase):

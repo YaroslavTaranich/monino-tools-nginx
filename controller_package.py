@@ -6,7 +6,7 @@ from pathlib import Path
 import stat
 import subprocess
 
-COMMIT = '5f2a414e66938c5b4ae3c660f664978fe7cc3411'
+COMMIT = '04a97ebb007e4aaac927a13f524372791d1fbe67'
 PREVIOUS = 'ac7a31b125f165cb369a72ea4dceb9bb51998ec4'
 ROOT = Path(__file__).resolve().parent
 MODES = {'bundle.py': 0o644, 'deploy.sh': 0o755, 'release.py': 0o644, 'rollback.sh': 0o755}

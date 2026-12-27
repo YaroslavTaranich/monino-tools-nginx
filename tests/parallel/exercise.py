@@ -107,6 +107,82 @@ def wait_candidate():
         'api.moninotools.ru:443:127.0.0.1:18443','--max-time','10','-fsS','https://api.moninotools.ru/health')
 
 
+def caddy_config(config):
+    Path('override.conf').write_text(config)
+    docker('stop','new')
+    docker('cp','override.conf','new:/etc/caddy/Caddyfile')
+    docker('start','new')
+    wait_candidate()
+
+
+def rollback_guards(rel, sql):
+    host = rel.host
+    original = host.state()
+    ids = rel.live()
+    config = Path('new.conf').read_text()
+    count = len(list(host.backups.iterdir()))
+
+    def blocked(reason):
+        cli('rollback',fail=reason)
+        check(host.state()==original and not host.pending.exists(), 'state changed during refusal')
+        check(ids == {k:v['Id'] for k,v in rel.inspect('postgres',*APPS).items()}, 'unexpected swap')
+
+    docker('stop','new')
+    blocked('Operation failed')
+    caddy_config(config.replace('monino-tools-infra/v1','wrong',1))
+    blocked('Candidate HTTPS mismatch moninotools.ru/.well-known')
+    caddy_config(config.replace('admin.moninotools.ru {','admin.moninotools.ru {\n respond /healthz 503'))
+    blocked('Candidate HTTPS mismatch admin.moninotools.ru/healthz')
+    caddy_config(config)
+    sql('CREATE TABLE drift(id int)')
+    blocked('Incompatible database')
+    sql('DROP TABLE drift')
+    docker('network','connect','candidate-entry',ids['admin'])
+    blocked('Network drift')
+    docker('network','disconnect','candidate-entry',ids['admin'])
+    saved = host.base/'saved-backups'
+    host.backups.rename(saved)
+    host.backups.touch()
+    blocked('Operation failed')
+    host.backups.unlink()
+    saved.rename(host.backups)
+    check(len(list(host.backups.iterdir()))==count, 'unexpected backup')
+    rel.probe()
+
+
+def failed_commit(rel):
+    host = rel.host
+    original = host.state()
+    ids = rel.live()
+    config = Path('new.conf').read_text()
+    caddy_config(config.replace('admin.moninotools.ru {','admin.moninotools.ru {\n respond /healthz 503'))
+    cli('rollback',fail='Candidate HTTPS mismatch admin.moninotools.ru/healthz')
+    check(host.state()==original and host.pending.exists(), 'unsafe commit after failed probe')
+    check(rel.live()['admin']!=ids['admin'], 'no replacement')
+    caddy_config(config)
+    cli('recover')
+    check(host.state()==original and not host.pending.exists(), 'failed recovery')
+    rel.probe()
+
+
+def break_app(app, cid):
+    host, path = {'user':('moninotools.ru','/'), 'api':('api.moninotools.ru','/health'),
+                  'admin':('admin.moninotools.ru','/healthz')}[app]
+    if app == 'admin':
+        Path('fault.conf').write_text('server { listen 80; location / { return 503; } }')
+        docker('cp','fault.conf',cid+':/etc/nginx/conf.d/default.conf')
+        docker('exec',cid,'nginx','-s','reload')
+        time.sleep(1)
+    else:
+        # Suspend Node only. Docker can still inspect and replace the running container.
+        docker('kill','--signal=STOP',cid)
+    result = sp.run(['curl','--disable','--noproxy','*','--connect-to',host+':443:127.0.0.1:18443',
+                     '--max-time','4','-s','-o','/dev/null','-w','%{http_code}','https://'+host+path],
+                    capture_output=True)
+    check((result.returncode,result.stdout) in [(28,b'000'),(0,b'502'),(0,b'503')], 'fault not reproduced')
+    print('upstream failure confirmed',app,result.returncode,result.stdout)
+
+
 def exercise(host, baseline, variants, old, before, backup):
     def check_state():
         inspect_state(host.base, 'infra', instance='parallel')
@@ -152,6 +228,7 @@ def exercise(host, baseline, variants, old, before, backup):
     original = host.state()
     check(original['previous'] is None and original['previous_infra'] is None,'unexpected previous')
     cli('register',baseline,fail='Expected unmanaged')
+    cli('rollback',fail='No previous release')
     archive, = host.backups.iterdir()
     run('./verify-backup.sh',str(archive),cwd=baseline.folder,env=baseline.env)
     cli('backup')
@@ -164,6 +241,14 @@ def exercise(host, baseline, variants, old, before, backup):
     for app, variant in variants.items():
         initial = candidate_state(baseline)
         for action, target, previous in [('deploy',variant,baseline), ('rollback',baseline,variant)]:
+            if action == 'rollback':
+                if app == 'user':
+                    rollback_guards(variant, sql)
+                if app == 'admin':
+                    failed_commit(variant)
+                    initial = candidate_state(variant)
+                check_state()
+                break_app(app, initial[app][0])
             count = len(list(host.backups.iterdir()))
             cli(action,variant if action=='deploy' else None)
             now = candidate_state(target)
@@ -224,7 +309,8 @@ def main():
     finally:
         registry.terminate()
         registry.wait(timeout=10)
-    docker('network','create','edge-monino')
+    docker('network','create','--internal','edge-monino')
+    docker('network','create','candidate-entry')
     exercise(host,baseline,variants,old,before,backup)
 
 

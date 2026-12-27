@@ -31,6 +31,10 @@ def export(work, user):
     binary = Path('.local/compose/5.4.0/docker-compose-linux-aarch64')
     (work / binary).parent.mkdir(parents=True)
     shutil.copy2(INFRA / binary, work / binary)
+    route = (INFRA / 'platform/proxy/rehearsal/monino-candidate.caddy').read_bytes()
+    if hashlib.sha256(route).hexdigest() != '94c2a18dd298ef715ede1d9d49540e734d62c0e2310fe4592e7e84d2f18fdfa0':
+        raise ValueError('Review changed candidate route')
+    (lab / 'candidate.caddy').write_bytes(route)
     pin = build(lab / 'controller')
     for name, expected in PINS.items():
         data = (LAB / name).read_bytes()
@@ -42,6 +46,14 @@ def export(work, user):
                                 "socket.gethostbyname(name) == ('127.0.0.1' if name == 'ghcr.io' else '127.0.0.2')")
         if name == 'listeners.py':
             text = text.replace('127.0.0.1:443:443', '127.0.0.1:18443:443')
+            text = text.replace("    Path('new.conf').write_text(text)",
+                                '''    text = text.replace('import defaults', 'import defaults' + chr(10)
+                        + Path('candidate.caddy').read_text())
+    Path('new.conf').write_text(text)''')
+            text = text.replace("'--network','edge-monino',*args", "'--network','candidate-entry'")
+            text = text.replace("    docker('start','new')",
+                                "    docker('network','connect',*args,'edge-monino','new')\n    docker('start','new')")
+            text = text.replace("args.extend(['--network-alias', name])", "args.extend(['--alias', name])")
         if name == 'run.sh':
             text = text.replace('steps=(prepare setup parallel)', 'steps=(prepare exercise)')
             text = text.replace('python3 -B tests/register_lab/inputs.py "$tmp/inputs"', 'mkdir "$tmp/inputs"')

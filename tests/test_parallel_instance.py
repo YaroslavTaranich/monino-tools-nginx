@@ -61,20 +61,56 @@ class Parallel(unittest.TestCase):
             resources(inventory, PROJECT)
 
     def test_no_public_fallback(self):
-        with patch('release.run', side_effect=['200']*4+['401']) as run:
-            candidate_smoke()
-            self.assertEqual(run.call_count, 5)
+        with patch('release.sp.run') as run:
+            run.return_value.stdout = b'monino-tools-infra/v1200'
+            # Check all three controls before the first ordinary route.
+            with self.assertRaisesRegex(ValueError, 'HTTPS mismatch moninotools.ru/$'):
+                candidate_smoke()
+            self.assertEqual(run.call_count, 4)
             for call in run.call_args_list:
-                args = call.args
+                args = call.args[0]
                 host = args[-1].split('/')[2]
                 self.assertEqual(args[args.index('--connect-to')+1], host+':443:127.0.0.1:18443')
                 self.assertEqual(args[args.index('--noproxy')+1], '*')
-                self.assertNotIn('--insecure',args)
-                self.assertNotIn('--location',args)
-        with patch('release.run',return_value='302') as run:
-            with self.assertRaises(ValueError):
-                candidate_smoke()
-            run.assert_called_once()
+                self.assertEqual(args[1], '--disable')
+                self.assertNotIn('--insecure', args)
+                self.assertNotIn('--location', args)
+                self.assertEqual(set(call.kwargs['env']), {'PATH'})
+
+    def test_control_exact_response(self):
+        from subprocess import CalledProcessError, CompletedProcess
+        good = CompletedProcess([], 0, b'monino-tools-infra/v1200')
+        for index in range(3):
+            for failure in [b'monino-tools-infra/v1\n200', b'wrong200', b'monino-tools-infra/v1302',
+                            b'502', b'503', 28, 60]:
+                bad = (CalledProcessError(failure, 'curl') if isinstance(failure, int)
+                       else CompletedProcess([], 0, failure))
+                with self.subTest(host=index, failure=failure), patch(
+                        'release.sp.run', side_effect=[good]*index+[bad]) as run:
+                    with self.assertRaises((CalledProcessError, ValueError)):
+                        candidate_smoke('api')
+                    self.assertEqual(run.call_count, index+1)
+
+    def test_rollback_routes(self):
+        for service in ('api', 'admin', 'user', None):
+            with patch('release.candidate_get') as get:
+                candidate_smoke(service)
+                calls = get.call_args_list
+                self.assertEqual([c.args[0] for c in calls[:3]],
+                                 ['moninotools.ru', 'admin.moninotools.ru', 'api.moninotools.ru'])
+                for call in calls[:3]:
+                    self.assertEqual(call.args[1], '/.well-known/taranich-infra/monino-candidate')
+                    self.assertEqual(call.kwargs['body'], b'monino-tools-infra/v1')
+                routes = [c.args[1] for c in calls[3:]]
+                self.assertEqual('/' in routes, service not in ('api','user'))
+                self.assertEqual('/healthz' in routes, service != 'admin')
+                for path in ('/health','/tools','/auth/profile'):
+                    self.assertEqual(path in routes, service != 'api')
+                if service == 'api':
+                    self.assertEqual(calls[3].args, ('moninotools.ru','/google7aa72a5db32a741f.html'))
+                    self.assertTrue(calls[3].kwargs['body'])
+        with self.assertRaises(ValueError):
+            candidate_smoke('unknown')
 
     def test_foreign_endpoint(self):
         edge = dict(Name='edge-monino',Driver='bridge',Containers={'other':{}})

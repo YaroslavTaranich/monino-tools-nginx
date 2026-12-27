@@ -81,7 +81,7 @@ class Tests(unittest.TestCase):
         rel.host = SimpleNamespace(project='fixture', edge=None)
         rel.ids = {a:a for a in APPS}
         rel.services = {a:dict(labels={},environment={}) for a in APPS}
-        items = {a:dict(Id=a,Image=a,State=dict(Health=dict(Status='healthy')),
+        items = {a:dict(Id=a,Image=a,State=dict(Status='running',Health=dict(Status='healthy')),
                         HostConfig={}, Config=dict(Labels={'com.docker.compose.project':'fixture',
                             'com.docker.compose.service':a},Env=[]),Mounts=[],
                         NetworkSettings=dict(Networks={'fixture_app-network':{}}))
@@ -93,6 +93,14 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rel.live()
         rel.live(require_app_health=False)
+        rel.live(replacing='admin')
+        with self.assertRaisesRegex(ValueError, 'Unhealthy admin'):
+            rel.live(replacing='user')
+        for status in ('exited', 'paused', 'restarting'):
+            items['admin']['State']['Status'] = status
+            with self.assertRaisesRegex(ValueError, 'Not running admin'):
+                rel.live(replacing='admin')
+        items['admin']['State']['Status'] = 'running'
         items['postgres']['State']['Health']['Status']='unhealthy'
         with self.assertRaises(ValueError):
             rel.live(require_app_health=False)
