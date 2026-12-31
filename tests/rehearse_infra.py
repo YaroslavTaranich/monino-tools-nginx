@@ -137,6 +137,27 @@ def refused(action, why):
 
 
 def exercise(host, key, make, refs):
+    if '--user-egress' not in sys.argv:
+        return exercise_infra(host, key, make, refs)
+    from release import EGRESS, egress_pin
+    assert host.test and host.edge and '--verify' not in sys.argv
+    assert docker('context', 'show') == 'desktop-linux'
+    assert EGRESS not in docker('network', 'ls', '--format', '{{.Name}}').splitlines()
+    profile = 'compose.user-egress.yaml'
+    shutil.copyfile(ROOT / 'projects' / MONINO / profile, host.base / profile)
+    nid = docker('network', 'create', '--label', 'taranich.purpose='+EGRESS,
+                 '--label', 'test.owner='+host.project, EGRESS)
+    try:
+        (host.base / 'user-egress.id').write_text(nid)
+        host.egress_id = egress_pin(host.base)
+        exercise_infra(host, key, make, refs)
+    finally:
+        net, = json.loads(docker('network', 'inspect', nid))
+        assert net['Labels']['test.owner'] == host.project and not net['Containers']
+        docker('network', 'rm', nid)
+
+
+def exercise_infra(host, key, make, refs):
     ref = selection(host,key)
     first = Release(host,key,infra=ref)
     if '--verify' in sys.argv:
@@ -164,7 +185,8 @@ def switches(host, first, make, refs, cid, cert):
     saved = data(first)
     refused(lambda:Host(host.base,host.project,'infra').lock(),'temporarily unavailable')
     refused(lambda:Host(host.base,host.project).state(),'mode mismatch')
-    for app in ('user','api','admin'):
+    user_only = '--user-egress' in sys.argv
+    for app in (('user',) if user_only else ('user','api','admin')):
         key = make([app])
         ref = selection(host,key,app=='user')
         target = Release(host,key,infra=ref)
@@ -187,9 +209,19 @@ def switches(host, first, make, refs, cid, cert):
             assert digest(backup/'release.json') == old.key
             if app=='user':
                 assert rel.inspect('user')['user']['HostConfig']['Memory'] == (324 if action=='deploy' else 320)*1024**2
+            if user_only:
+                from release import EGRESS
+                user = rel.inspect('user')['user']
+                assert user['NetworkSettings']['Networks'][EGRESS]['NetworkID'] == host.egress_id
+                assert set(json.loads(docker('network','inspect',EGRESS))[0]['Containers']) == {user['Id']}
+                routes = docker('exec',user['Id'],'cat','/proc/net/route')
+                assert any(line.split()[1] == '00000000' for line in routes.splitlines()[1:])
             print(action,app,'OK')
             before = after
         assert after[app][3] == initial[app][3]
+    if user_only:
+        print('Host.switch User A/B/A, pinned egress, HTTPS, session, data, backups OK')
+        return
     negatives(host,first,target,make,refs,cid,cert,cookie,saved)
 
 
