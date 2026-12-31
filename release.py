@@ -86,6 +86,33 @@ def private_config(env, labels):
 MOUNTS = {'postgres': ('pgdata', '/var/lib/postgresql/data'), 'api': ('static-data', '/app/static')}
 
 
+EGRESS = 'monino-user-egress'
+EGRESS_SHA = '679e9dd6c606cd9e9ec7a33bcb33b09fcd3daf7bc200d97b15ce783995b0e775'
+
+
+def egress_pin(base):
+    overlay = base / 'compose.user-egress.yaml'
+    pin = base / 'user-egress.id'
+    if not any(os.path.lexists(p) for p in (overlay, pin)):
+        return None
+    for path in (overlay, pin):
+        private_path(base, path)
+        check(path.is_file(), 'Incomplete egress profile')
+    network_id = pin.read_text().strip()
+    check(re.fullmatch(HEX, network_id) and digest(overlay) == EGRESS_SHA, 'Invalid egress profile')
+    return network_id
+
+
+def check_egress(network, expected, project=PARALLEL):
+    check(network['Name'] == EGRESS and network['Id'] == expected
+          and network['Driver'] == 'bridge' and not network['Internal']
+          and (network.get('Labels') or {}).get('taranich.purpose') == EGRESS,
+          'Unexpected user egress network')
+    peers = network.get('Containers') or {}
+    check(len(peers) <= 1 and all(p['Name'] == project + '-user-1' for p in peers.values()),
+          'Foreign egress endpoint')
+
+
 def validate_model(host, model):
     project = host.project
     services = model['services']
@@ -99,7 +126,13 @@ def validate_model(host, model):
     if host.edge or host.test:
         check(set(services) == {*APPS, 'postgres'}, 'Unexpected services')
     if host.edge:
-        check(set(nets) == {'edge', 'app-network'} and nets['edge']['external']
+        allowed = {'edge', 'app-network'}
+        if getattr(host, 'egress_id', None):
+            allowed.add('user-egress')
+            outbound = nets.get('user-egress', {})
+            check(outbound.get('name') == EGRESS and outbound.get('external') is True
+                  and not outbound.get('ipam'), 'Wrong egress network')
+        check(set(nets) == allowed and nets['edge']['external']
               and nets['edge']['name'] == host.edge, 'Wrong edge network')
         check(set(model['volumes']) == {'pgdata', 'static-data'}, 'Volume drift')
         for name, spec in model['volumes'].items():
@@ -110,6 +143,8 @@ def validate_model(host, model):
         expected = {'app-network'}
         if host.edge and app != 'postgres':
             expected = {'edge', 'app-network'} if app == 'api' else {'edge'}
+        if app == 'user' and getattr(host, 'egress_id', None):
+            expected.add('user-egress')
         check(set(spec['networks']) == expected and not spec.get('network_mode'), 'Network drift')
         check(not spec.get('ports') and not spec.get('build'), 'Unexpected ports or build')
         if host.test or host.edge:
@@ -153,6 +188,8 @@ class Release:
                 private_path(host.base, self.overlay)
             self.env['EDGE_NETWORK'] = host.edge
             self.env['COMPOSE_FILE'] += ':' + str(self.overlay)
+            if getattr(host, 'egress_id', None):
+                self.env['COMPOSE_FILE'] += ':' + str(host.base / 'compose.user-egress.yaml')
             if host.test:
                 # Apply isolation last. Empty discovery variables would undo !reset.
                 self.isolation = host.base / ('verify-' + key + '.yml')
@@ -203,6 +240,12 @@ class Release:
 
     def validate_files(self):
         if self.infra:
+            if getattr(self.host, 'parallel', False) or getattr(self.host, 'egress_id', None):
+                pin = egress_pin(self.host.base)
+                check(pin == getattr(self.host, 'egress_id', None), 'Egress profile changed')
+                if pin:
+                    check_egress(json.loads(run('docker', 'network', 'inspect', EGRESS))[0],
+                                 pin, self.host.project)
             if self.host.test:
                 check(not self.isolation.is_symlink() and self.isolation.read_bytes() == self.isolation_bytes,
                       'Isolation checksum')
@@ -263,6 +306,9 @@ class Release:
         expected = {private}
         if edge and app != 'postgres':
             expected = {edge, private} if app == 'api' else {edge}
+        if app == 'user' and getattr(self.host, 'egress_id', None):
+            expected.add(EGRESS)
+            resources = {**resources, EGRESS: self.host.egress_id}
         check(set(networks) == expected, 'Network drift')
         check(not item['HostConfig'].get('PortBindings') and not item['HostConfig'].get('PublishAllPorts')
               and not any((item['NetworkSettings'].get('Ports') or {}).values()), 'Published ports')
@@ -513,6 +559,7 @@ class Host:
         self.edge = None
         if mode == 'infra':
             self.edge = (project + '-' if self.test else '') + 'edge-monino'
+        self.egress_id = egress_pin(base) if self.parallel else None
         self.platform = platform()
         separate = self.test or self.parallel
         self.envfile = base / 'runtime.env' if separate else base.parent / PROJECT / '.env'
